@@ -123,6 +123,9 @@ mod scanner;
 mod token;
 pub mod value;
 
+// next gen
+pub mod ng;
+
 pub use crate::error::FltrError;
 pub use crate::value::Value;
 

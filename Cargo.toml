@@ -18,8 +18,8 @@ regex  = { version = "1.6", optional = true }
 regex = [ "dep:regex" ]
 
 [dev-dependencies]
-test-case = "2.2"
-criterion = "0.4"
+test-case = "3.4.1"
+criterion = "0.8.2"
 
 [[bench]]
 name = "bench_rt"
