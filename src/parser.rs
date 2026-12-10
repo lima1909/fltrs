@@ -371,9 +371,9 @@ pub(crate) fn iws<R>(
 
 // map convert the given str in an type per FromStr trait
 // "true" -> true
-pub(crate) fn map<'a, V: 'a>(input: &'a str) -> impl FnMut(&mut Parser) -> Result<V> + 'a
+pub(crate) fn map<'a, V>(input: &'a str) -> impl FnMut(&mut Parser) -> Result<V> + 'a
 where
-    V: FromStr,
+    V: FromStr + 'a,
 {
     move |parser: &mut Parser| {
         if parser.take(input) {
@@ -551,7 +551,7 @@ mod test {
     #[test_case("true" => Bool(true) ; "true_val")]
     #[test_case("false" => Bool(false) ; "false_val")]
     #[test_case(r#""false""# => Text("false".into()) ; "false_string_val")]
-    #[test_case(r#"'X'"# => Char('X'.into()) ; "X_char_val")]
+    #[test_case(r#"'X'"# => Char('X') ; "X_char_val")]
     #[test_case(r#"[1]"# => List(vec![Int(1)]) ; "list_1")]
     fn value_check(input: &str) -> Value {
         let mut p = Parser::new(input);

@@ -46,11 +46,8 @@ pub fn text_value_to_uppercase(value: &Value) -> Option<Value> {
         Value::List(l) => {
             let mut result = vec![];
             for v in l {
-                if let Some(x) = text_value_to_uppercase(v) {
-                    result.push(x);
-                } else {
-                    return None;
-                }
+                let x = text_value_to_uppercase(v)?;
+                result.push(x);
             }
             Some(Value::List(result))
         }
@@ -223,7 +220,7 @@ fn one_of(v: Value) -> Result<PredicateFn> {
 
 #[cfg(feature = "regex")]
 fn regex(v: Value) -> Result<PredicateFn> {
-    let regex = regex::Regex::new(&v.as_string()).or_else(|e| Err(FltrError(e.to_string())))?;
+    let regex = regex::Regex::new(&v.as_string()).map_err(|e| FltrError(e.to_string()))?;
     Ok(Box::new(move |arg: &dyn Filterable| {
         regex.is_match(&arg.as_string())
     }))

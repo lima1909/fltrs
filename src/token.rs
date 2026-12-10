@@ -113,7 +113,7 @@ impl Display for Predicate {
             write!(fm, "{p} ")?;
         }
 
-        write!(fm, "{} {}", &self.op, &self.value)
+        write!(fm, "{} {}", self.op, self.value)
     }
 }
 

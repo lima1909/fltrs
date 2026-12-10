@@ -11,9 +11,10 @@ pub enum TokenKind {
     Ge,
     In,
     Like,
-    Sounds,
     Fuzzy,
+    Sounds,
     Between,
+
     /// Extionsion of a custom defined relation: ^[a-zA-Z][a-zA-Z0-9_]*$
     Custom,
 
@@ -30,6 +31,8 @@ pub enum TokenKind {
     LParen,
     /// closing parentheses
     RParen,
+    /// Separator of the values in a list: in (1, 2, 3)
+    Comma,
 
     // Datatype
     /// Boolean: true|false
@@ -54,8 +57,8 @@ impl fmt::Display for TokenKind {
             TokenKind::Ge => ">=",
             TokenKind::In => "in",
             TokenKind::Like => "like",
-            TokenKind::Sounds => "sounds",
             TokenKind::Fuzzy => "fuzzy",
+            TokenKind::Sounds => "sounds",
             TokenKind::Between => "between",
             TokenKind::Custom => "custom",
 
@@ -67,6 +70,7 @@ impl fmt::Display for TokenKind {
             // Grouping
             TokenKind::LParen => "(",
             TokenKind::RParen => ")",
+            TokenKind::Comma => ",",
 
             // Datatype
             TokenKind::Bool => "bool",
@@ -81,40 +85,40 @@ impl fmt::Display for TokenKind {
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct Token {
-    start: usize,
-    end: usize,
-    kind: TokenKind,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) kind: TokenKind,
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum LexerErrorKind {
-    WrongTokenKind(TokenKind),
-    WithMessage(String),
+    WrongTokenKind {
+        expected: TokenKind,
+    },
+    MissingClosingQuote(u8),
     /// End of file/input
     Eof,
 }
 
-#[derive(Debug, PartialEq, Eq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct LexerError {
-    pos: usize,
-    kind: LexerErrorKind,
-    got: Option<u8>,
+    pub(super) pos: usize,
+    pub(super) kind: LexerErrorKind,
+    pub(super) char: Option<u8>,
 }
 
 impl fmt::Display for LexerError {
     fn fmt(&self, fm: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { pos, kind, got } = self;
+        let Self { pos, kind, char } = self;
         match kind {
-            LexerErrorKind::WrongTokenKind(tk) => write!(
+            LexerErrorKind::WrongTokenKind { expected: tk } => write!(
                 fm,
-                "invalid input at position: {pos}, for token kind: {tk}, got: '{c}'",
-                c = got.map(|b| b as char).unwrap_or(' ')
+                "invalid char: '{c}' at position: {pos}, excepted token: {tk}",
+                c = char.map(|b| b as char).unwrap_or(' ')
             ),
-            LexerErrorKind::WithMessage(msg) => write!(
-                fm,
-                "invalid input at position: {pos}, with error message: '{msg}', got: '{c}'",
-                c = got.map(|b| b as char).unwrap_or(' ')
-            ),
+            LexerErrorKind::MissingClosingQuote(q) => {
+                write!(fm, "missing closing quote: '{c}'", c = *q as char)
+            }
             LexerErrorKind::Eof => write!(fm, "end of input"),
         }
     }
@@ -126,19 +130,19 @@ pub type Result = std::result::Result<Token, LexerError>;
 
 #[derive(Debug)]
 pub struct Lexer<'a> {
-    input: &'a [u8],
+    input: &'a str,
     pos: usize,
 }
 
 impl<'a> Lexer<'a> {
-    pub fn new<R>(input: &'a R) -> Self
-    where
-        R: AsRef<[u8]> + ?Sized,
-    {
-        Self {
-            input: input.as_ref(),
-            pos: 0,
-        }
+    pub fn new(input: &'a str) -> Self {
+        Self { input, pos: 0 }
+    }
+
+    /// The input as bytes: this is only a cast, no copy and no check.
+    #[inline(always)]
+    fn bytes(&self) -> &'a [u8] {
+        self.input.as_bytes()
     }
 
     pub fn next_token(&mut self) -> Result {
@@ -148,7 +152,7 @@ impl<'a> Lexer<'a> {
         self.skip_whitespace();
 
         // check, is EOF
-        let Some(&b) = self.input.get(self.pos) else {
+        let Some(&b) = self.bytes().get(self.pos) else {
             return Err(self.error(self.pos, Eof));
         };
 
@@ -162,19 +166,29 @@ impl<'a> Lexer<'a> {
                     Ok(self.read_number())
                 } else {
                     // a single - is not a valid token
-                    Err(self.error(self.pos + 1, WrongTokenKind(TokenKind::Int)))
+                    Err(self.error(
+                        self.pos + 1,
+                        WrongTokenKind {
+                            expected: TokenKind::Int,
+                        },
+                    ))
                 }
             }
             b'=' => Ok(self.token(TokenKind::Eq, 1)),
             b'(' => Ok(self.token(TokenKind::LParen, 1)),
             b')' => Ok(self.token(TokenKind::RParen, 1)),
+            b',' => Ok(self.token(TokenKind::Comma, 1)),
             b'!' => {
                 if self.peek_is(b'=') {
                     Ok(self.token(TokenKind::Neq, 2))
                 } else {
                     // a single ! is not a valid token (yet)
-                    // self.token(TokenKind::Invalid, 1)
-                    Err(self.error(self.pos + 1, WrongTokenKind(TokenKind::Eq)))
+                    Err(self.error(
+                        self.pos + 1,
+                        WrongTokenKind {
+                            expected: TokenKind::Eq,
+                        },
+                    ))
                 }
             }
             b'<' => {
@@ -191,14 +205,19 @@ impl<'a> Lexer<'a> {
                     Ok(self.token(TokenKind::Gt, 1))
                 }
             }
-            _ => Err(self.error(self.pos, WrongTokenKind(TokenKind::Custom))),
+            _ => Err(self.error(
+                self.pos,
+                WrongTokenKind {
+                    expected: TokenKind::Custom,
+                },
+            )),
         }
     }
 
     #[inline(always)]
     fn read_keyword(&mut self) -> Token {
         let start = self.pos;
-        let bytes = self.input;
+        let bytes = self.bytes();
 
         // Slicing auf &bytes[start..] eliminiert den unteren Bounds-Check;
         // iter().position() eliminiert den Bounds-Check komplett!
@@ -254,7 +273,7 @@ impl<'a> Lexer<'a> {
     /// The token spans only the content, so the text can be used without any copy.
     #[inline(always)]
     fn read_text(&mut self, quote: u8) -> Result {
-        let bytes = self.input;
+        let bytes = self.bytes();
         // skip the opening quote
         let start = self.pos + 1;
 
@@ -273,13 +292,7 @@ impl<'a> Lexer<'a> {
                 // no closing quote: the rest of the input (with the opening quote) is invalid
                 self.pos = bytes.len();
                 let pos = bytes.len() - 1;
-                Err(self.error(
-                    pos,
-                    LexerErrorKind::WithMessage(format!(
-                        "missing closing quote: {q}",
-                        q = quote as char
-                    )),
-                ))
+                Err(self.error(pos, LexerErrorKind::MissingClosingQuote(quote)))
             }
         }
     }
@@ -290,7 +303,7 @@ impl<'a> Lexer<'a> {
     /// and can convert the token without scanning it again.
     #[inline(always)]
     fn read_number(&mut self) -> Token {
-        let bytes = self.input;
+        let bytes = self.bytes();
         let start = self.pos;
 
         // skip the first byte: a digit or the sign
@@ -309,15 +322,15 @@ impl<'a> Lexer<'a> {
 
     #[inline(always)]
     fn skip_whitespace(&mut self) {
-        let bytes = self.input;
+        let bytes = self.bytes();
         let mut pos = self.pos;
 
-        while pos < bytes.len()
-            && (bytes[pos] == b' '
-                || bytes[pos] == b'\t'
-                || bytes[pos] == b'\n'
-                || bytes[pos] == b'\r')
-        {
+        // fast exit: the most tokens start directly, e.g. after an identifier or a (
+        if pos < bytes.len() && bytes[pos] > b' ' {
+            return;
+        }
+
+        while pos < bytes.len() && is_whitespace(bytes[pos]) {
             pos += 1;
         }
 
@@ -341,66 +354,66 @@ impl<'a> Lexer<'a> {
         LexerError {
             pos,
             kind,
-            got: self.input.get(pos).copied(),
+            char: self.bytes().get(pos).copied(),
         }
     }
 
     /// Checks whether the byte after the current position is a digit.
     #[inline(always)]
     fn peek_is_digit(&self) -> bool {
-        matches!(self.input.get(self.pos + 1), Some(b'0'..=b'9'))
+        matches!(self.bytes().get(self.pos + 1), Some(b'0'..=b'9'))
     }
 
     /// Checks whether the byte after the current position is b.
     #[inline(always)]
     fn peek_is(&self, b: u8) -> bool {
-        self.input.get(self.pos + 1) == Some(&b)
+        self.bytes().get(self.pos + 1) == Some(&b)
     }
 
-    #[inline(always)]
-    pub fn is_input_utf8(&self) -> bool {
-        std::str::from_utf8(self.input).is_ok()
-    }
-
+    /// The text of the token. The token borders are always next to an ASCII byte,
+    /// so this never panics and needs no UTF-8 validation.
     #[inline(always)]
     pub fn token_as_str(&self, token: &Token) -> &'a str {
-        std::str::from_utf8(&self.input[token.start..token.end]).unwrap()
+        &self.input[token.start..token.end]
     }
 }
 
-const OR: u64 = u64::from_le_bytes(*b"or      ");
-const IN: u64 = u64::from_le_bytes(*b"in      ");
-const AND: u64 = u64::from_le_bytes(*b"and     ");
-const NOT: u64 = u64::from_le_bytes(*b"not     ");
-const TRUE: u64 = u64::from_le_bytes(*b"true    ");
-const LIKE: u64 = u64::from_le_bytes(*b"like    ");
-const FALSE: u64 = u64::from_le_bytes(*b"false   ");
-const FUZZY: u64 = u64::from_le_bytes(*b"fuzzy   ");
-const SOUNDS: u64 = u64::from_le_bytes(*b"sounds  ");
-const BETWEEN: u64 = u64::from_le_bytes(*b"between ");
+// the keywords are computed with the same function as the input
+const OR: u64 = lower_word::<2>(b"or");
+const IN: u64 = lower_word::<2>(b"in");
+const AND: u64 = lower_word::<3>(b"and");
+const NOT: u64 = lower_word::<3>(b"not");
+const TRUE: u64 = lower_word::<4>(b"true");
+const LIKE: u64 = lower_word::<4>(b"like");
+const FALSE: u64 = lower_word::<5>(b"false");
+const FUZZY: u64 = lower_word::<5>(b"fuzzy");
+const SOUNDS: u64 = lower_word::<6>(b"sounds");
+const BETWEEN: u64 = lower_word::<7>(b"between");
 
 /// Loads the first N bytes (N <= 8) of the ident into a u64, ASCII-lowercased
-/// and padded with spaces. N is a constant, so the copy is a fixed-size load.
+/// and padded with spaces. N is a constant, so the loop becomes a fixed-size load.
 #[inline(always)]
-fn lower_word<const N: usize>(ident: &[u8]) -> u64 {
+const fn lower_word<const N: usize>(ident: &[u8]) -> u64 {
+    // compile error instead of a runtime panic, if N is too big
     const { assert!(N <= 8, "N is max 8") };
 
     let mut buf = [0u8; 8];
-    buf[..N].copy_from_slice(&ident[..N]);
+    let mut i = 0;
+    while i < N {
+        buf[i] = ident[i];
+        i += 1;
+    }
     u64::from_le_bytes(buf) | 0x2020_2020_2020_2020
 }
 
-// const fn lower_word<const N: usize>(ident: &[u8]) -> u64 {
-//     const { assert!(N <= 8, "N is max 8") };
-//
-//     let mut buf = [0u8; 8];
-//     let mut i = 0;
-//     while i < N {
-//         buf[i] = ident[i];
-//         i += 1;
-//     }
-//     u64::from_le_bytes(buf) | 0x2020_2020_2020_2020
-// }
+/// One bit for every whitespace: space, \t, \n and \r.
+const WHITESPACE: u64 = (1 << b' ') | (1 << b'\t') | (1 << b'\n') | (1 << b'\r');
+
+/// Checks the byte with one compare and one bit test instead of four compares.
+#[inline(always)]
+const fn is_whitespace(b: u8) -> bool {
+    b <= b' ' && (WHITESPACE >> b) & 1 == 1
+}
 
 /// Counts the leading ASCII digits.
 #[inline(always)]
@@ -410,15 +423,6 @@ fn count_digits(bytes: &[u8]) -> usize {
         .position(|b| !b.is_ascii_digit())
         .unwrap_or(bytes.len())
 }
-
-// #[inline(always)]
-// const fn count_digits(bytes: &[u8]) -> usize {
-//     let mut i = 0;
-//     while i < bytes.len() && bytes[i].is_ascii_digit() {
-//         i += 1;
-//     }
-//     i
-// }
 
 /// 256-Byte-Table to compile time, generate: true for [a-zA-Z0-9_]
 const IS_IDENT: [bool; 256] = {
@@ -453,6 +457,8 @@ mod test {
     #[test_case(" (a"             => (LParen, 1, 2, "("))]
     #[test_case("()"              => (LParen, 0, 1, "("))]
     #[test_case(")("              => (RParen, 0, 1, ")"))]
+    #[test_case(","               => (Comma,  0, 1, ","))]
+    #[test_case(" ,1"             => (Comma,  1, 2, ","))]
     #[test_case(" oR "            => (Or,    1, 3, "oR"))]
     #[test_case(" AND "           => (And,   1, 4, "AND"))]
     #[test_case("not "            => (Not,   0, 3, "not"))]
@@ -514,19 +520,19 @@ mod test {
         (token.kind, token.start, token.end, text)
     }
 
-    #[test_case("-"        => LexerError{pos: 1, kind: LexerErrorKind::WrongTokenKind(TokenKind::Int),    got: None})]
-    #[test_case("-a"       => LexerError{pos: 1, kind: LexerErrorKind::WrongTokenKind(TokenKind::Int),    got: Some(b'a')})]
-    #[test_case("- 1"      => LexerError{pos: 1, kind: LexerErrorKind::WrongTokenKind(TokenKind::Int),    got: Some(b' ')})]
-    #[test_case("!"        => LexerError{pos: 1, kind: LexerErrorKind::WrongTokenKind(TokenKind::Eq),     got: None})]
-    #[test_case("!a"       => LexerError{pos: 1, kind: LexerErrorKind::WrongTokenKind(TokenKind::Eq),     got: Some(b'a')})]
-    #[test_case("&"        => LexerError{pos: 0, kind: LexerErrorKind::WrongTokenKind(TokenKind::Custom), got: Some(b'&')})]
-    #[test_case("äö€"      => LexerError{pos: 0, kind: LexerErrorKind::WrongTokenKind(TokenKind::Custom), got: Some("ä".as_bytes()[0])})]
-    #[test_case(".5"       => LexerError{pos: 0, kind: LexerErrorKind::WrongTokenKind(TokenKind::Custom), got: Some(b'.')})]
-    #[test_case(r#""abc"#  => LexerError{pos: 3, kind: LexerErrorKind::WithMessage("missing closing quote: \"".into()), got: Some(b'c')})]
-    #[test_case(r#"""#     => LexerError{pos: 0, kind: LexerErrorKind::WithMessage("missing closing quote: \"".into()), got: Some(b'"')})]
-    #[test_case(r#"'abc"#  => LexerError{pos: 3, kind: LexerErrorKind::WithMessage("missing closing quote: '".into()), got: Some(b'c')})]
-    #[test_case(r#"'abc""# => LexerError{pos: 4, kind: LexerErrorKind::WithMessage("missing closing quote: '".into()), got: Some(b'"')})]
-    #[test_case(""         => LexerError{pos: 0, kind: LexerErrorKind::Eof, got: None})]
+    #[test_case("-"        => LexerError{pos: 1, kind: LexerErrorKind::WrongTokenKind{expected: TokenKind::Int},    char: None})]
+    #[test_case("-a"       => LexerError{pos: 1, kind: LexerErrorKind::WrongTokenKind{expected: TokenKind::Int},    char: Some(b'a')})]
+    #[test_case("- 1"      => LexerError{pos: 1, kind: LexerErrorKind::WrongTokenKind{expected: TokenKind::Int},    char: Some(b' ')})]
+    #[test_case("!"        => LexerError{pos: 1, kind: LexerErrorKind::WrongTokenKind{expected: TokenKind::Eq},     char: None})]
+    #[test_case("!a"       => LexerError{pos: 1, kind: LexerErrorKind::WrongTokenKind{expected: TokenKind::Eq},     char: Some(b'a')})]
+    #[test_case("&"        => LexerError{pos: 0, kind: LexerErrorKind::WrongTokenKind{expected: TokenKind::Custom}, char: Some(b'&')})]
+    #[test_case("äö€"      => LexerError{pos: 0, kind: LexerErrorKind::WrongTokenKind{expected: TokenKind::Custom}, char: Some("ä".as_bytes()[0])})]
+    #[test_case(".5"       => LexerError{pos: 0, kind: LexerErrorKind::WrongTokenKind{expected: TokenKind::Custom}, char: Some(b'.')})]
+    #[test_case(r#""abc"#  => LexerError{pos: 3, kind: LexerErrorKind::MissingClosingQuote(b'"'), char: Some(b'c')})]
+    #[test_case(r#"""#     => LexerError{pos: 0, kind: LexerErrorKind::MissingClosingQuote(b'"'), char: Some(b'"')})]
+    #[test_case(r#"'abc"#  => LexerError{pos: 3, kind: LexerErrorKind::MissingClosingQuote(b'\''), char: Some(b'c')})]
+    #[test_case(r#"'abc""# => LexerError{pos: 4, kind: LexerErrorKind::MissingClosingQuote(b'\''), char: Some(b'"')})]
+    #[test_case(""         => LexerError{pos: 0, kind: LexerErrorKind::Eof, char: None})]
     fn next_token_error(input: &str) -> LexerError {
         let mut lexer = Lexer::new(input);
         lexer.next_token().err().unwrap()
@@ -571,12 +577,44 @@ mod test {
     #[test_case(Custom => "custom")]
     #[test_case(LParen => "(")]
     #[test_case(RParen => ")")]
+    #[test_case(Comma => ",")]
     #[test_case(Bool => "bool")]
     #[test_case(Int => "int")]
     #[test_case(Float => "float")]
     #[test_case(Text => "text")]
     fn display(kind: TokenKind) -> String {
         kind.to_string()
+    }
+
+    #[test]
+    fn whitespace() {
+        for b in 0..=u8::MAX {
+            assert_eq!(
+                is_whitespace(b),
+                matches!(b, b' ' | b'\t' | b'\n' | b'\r'),
+                "byte: {b}"
+            );
+        }
+
+        // all kinds of whitespace between the tokens and at the end
+        let mut lexer = Lexer::new("a \t\r\n =\n\n1 \t");
+        let mut kinds = Vec::new();
+        while let Ok(token) = lexer.next_token() {
+            kinds.push(token.kind);
+        }
+        assert_eq!(kinds, [Custom, Eq, Int]);
+        assert_eq!(lexer.pos, lexer.input.len());
+    }
+
+    #[test]
+    fn keyword_consts() {
+        // padded with spaces, because of the | 0x20
+        assert_eq!(OR, u64::from_le_bytes(*b"or      "));
+        assert_eq!(BETWEEN, u64::from_le_bytes(*b"between "));
+        // not case-sensitive
+        assert_eq!(lower_word::<7>(b"BeTwEeN"), BETWEEN);
+        // only the first N bytes are used
+        assert_eq!(lower_word::<2>(b"order"), OR);
     }
 
     #[test]

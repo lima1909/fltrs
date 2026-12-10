@@ -197,7 +197,6 @@ impl<V: PartialEq<Value> + PartialOrd<Value> + AsString> Filterable for V {}
 ///     }
 /// }
 /// ```
-
 pub trait PathResolver {
     /// Returns all possible pathes (fields) of the given struct.
     fn pathes() -> &'static [&'static str];
@@ -263,7 +262,6 @@ impl<F: Filterable> PathResolver for F {
 ///     }
 /// }
 /// ```
-
 #[macro_export]
 macro_rules! path_resolver {
     ( $t:ty : $path:ident ) => {
@@ -401,7 +399,6 @@ pub fn query_ref<PR: PathResolver + 'static>(query: &str) -> Result<impl Fn(&&PR
 /// assert_eq!(vec![1025, 4001], result);
 ///
 /// ```
-
 pub struct Query {
     ops: Operators,
     as_value_fn: Vec<(&'static str, AsValueFn)>,
@@ -449,7 +446,7 @@ mod test {
 
     #[test]
     fn iter_string_ref() {
-        let v = vec![String::from("a"), String::from("b"), String::from("c")];
+        let v = [String::from("a"), String::from("b"), String::from("c")];
         let result: Vec<&String> = v.iter().filter(query_ref(r#" = "a" "#).unwrap()).collect();
         assert_eq!(vec![&String::from("a")], result);
     }
