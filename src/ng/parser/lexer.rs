@@ -1,22 +1,23 @@
 use std::fmt;
 
+#[repr(u8)]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum TokenKind {
-    // Relation
-    Eq,
-    Neq,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    In,
-    Like,
-    Fuzzy,
-    Sounds,
-    Between,
+    // Operations (Op)
+    Eq = 0,
+    Neq = 1,
+    Lt = 2,
+    Le = 3,
+    Gt = 4,
+    Ge = 5,
+    In = 6,
+    Like = 7,
+    Fuzzy = 8,
+    Sounds = 9,
+    Between = 10,
 
-    /// Extionsion of a custom defined relation: ^[a-zA-Z][a-zA-Z0-9_]*$
-    Custom,
+    /// path or custom-extionsion of a user defined operation: ^[a-zA-Z][a-zA-Z0-9_]*$
+    Ident,
 
     // Logical
     /// Logical AND
@@ -34,7 +35,7 @@ pub enum TokenKind {
     /// Separator of the values in a list: in (1, 2, 3)
     Comma,
 
-    // Datatype
+    // Value datatypes
     /// Boolean: true|false
     Bool,
     /// Integer: -?[0-9]+
@@ -48,7 +49,7 @@ pub enum TokenKind {
 impl fmt::Display for TokenKind {
     fn fmt(&self, fm: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
-            // Relation
+            // Operations
             TokenKind::Eq => "=",
             TokenKind::Neq => "!=",
             TokenKind::Lt => "<",
@@ -60,7 +61,7 @@ impl fmt::Display for TokenKind {
             TokenKind::Fuzzy => "fuzzy",
             TokenKind::Sounds => "sounds",
             TokenKind::Between => "between",
-            TokenKind::Custom => "custom",
+            TokenKind::Ident => "ident",
 
             // Logical
             TokenKind::And => "and",
@@ -208,7 +209,7 @@ impl<'a> Lexer<'a> {
             _ => Err(self.error(
                 self.pos,
                 WrongTokenKind {
-                    expected: TokenKind::Custom,
+                    expected: TokenKind::Ident,
                 },
             )),
         }
@@ -237,32 +238,32 @@ impl<'a> Lexer<'a> {
             2 => match lower_word::<2>(ident) {
                 OR => TokenKind::Or,
                 IN => TokenKind::In,
-                _ => TokenKind::Custom,
+                _ => TokenKind::Ident,
             },
             3 => match lower_word::<3>(ident) {
                 AND => TokenKind::And,
                 NOT => TokenKind::Not,
-                _ => TokenKind::Custom,
+                _ => TokenKind::Ident,
             },
             4 => match lower_word::<4>(ident) {
                 TRUE => TokenKind::Bool,
                 LIKE => TokenKind::Like,
-                _ => TokenKind::Custom,
+                _ => TokenKind::Ident,
             },
             5 => match lower_word::<5>(ident) {
                 FALSE => TokenKind::Bool,
                 FUZZY => TokenKind::Fuzzy,
-                _ => TokenKind::Custom,
+                _ => TokenKind::Ident,
             },
             6 => match lower_word::<6>(ident) {
                 SOUNDS => TokenKind::Sounds,
-                _ => TokenKind::Custom,
+                _ => TokenKind::Ident,
             },
             7 => match lower_word::<7>(ident) {
                 BETWEEN => TokenKind::Between,
-                _ => TokenKind::Custom,
+                _ => TokenKind::Ident,
             },
-            _ => TokenKind::Custom,
+            _ => TokenKind::Ident,
         };
 
         Token { start, end, kind }
@@ -500,19 +501,19 @@ mod test {
     #[test_case(" 0.25 "          => (Float, 1, 5, "0.25"))]
     #[test_case("3.14159)"        => (Float, 0, 7, "3.14159"))]
     #[test_case("1.2.3"           => (Float, 0, 3, "1.2"))]
-    #[test_case("likes"           => (Custom,   0, 5, "likes"))]
-    #[test_case("sound"           => (Custom,   0, 5, "sound"))]
-    #[test_case("betweens"        => (Custom,   0, 8, "betweens"))]
-    #[test_case("between1"        => (Custom,   0, 8, "between1"))]
-    #[test_case("l1ke"            => (Custom,   0, 4, "l1ke"))]
-    #[test_case("or_"             => (Custom,   0, 3, "or_"))]
-    #[test_case("no_1"            => (Custom,   0, 4, "no_1"))]
-    #[test_case("ident"           => (Custom, 0, 5, "ident"))]
-    #[test_case("id_ent"          => (Custom, 0, 6, "id_ent"))]
-    #[test_case("Id_enT"          => (Custom, 0, 6, "Id_enT"))]
-    #[test_case("order"           => (Custom, 0, 5, "order"))]
-    #[test_case("a1 = 1"          => (Custom, 0, 2, "a1"))]
-    #[test_case("a1€ = 1"         => (Custom, 0, 2, "a1"))]
+    #[test_case("likes"           => (Ident,   0, 5, "likes"))]
+    #[test_case("sound"           => (Ident,   0, 5, "sound"))]
+    #[test_case("betweens"        => (Ident,   0, 8, "betweens"))]
+    #[test_case("between1"        => (Ident,   0, 8, "between1"))]
+    #[test_case("l1ke"            => (Ident,   0, 4, "l1ke"))]
+    #[test_case("or_"             => (Ident,   0, 3, "or_"))]
+    #[test_case("no_1"            => (Ident,   0, 4, "no_1"))]
+    #[test_case("ident"           => (Ident, 0, 5, "ident"))]
+    #[test_case("id_ent"          => (Ident, 0, 6, "id_ent"))]
+    #[test_case("Id_enT"          => (Ident, 0, 6, "Id_enT"))]
+    #[test_case("order"           => (Ident, 0, 5, "order"))]
+    #[test_case("a1 = 1"          => (Ident, 0, 2, "a1"))]
+    #[test_case("a1€ = 1"         => (Ident, 0, 2, "a1"))]
     fn next_token_ok(input: &str) -> (TokenKind, usize, usize, &str) {
         let mut lexer = Lexer::new(input);
         let token = lexer.next_token().unwrap();
@@ -525,9 +526,9 @@ mod test {
     #[test_case("- 1"      => LexerError{pos: 1, kind: LexerErrorKind::WrongTokenKind{expected: TokenKind::Int},    char: Some(b' ')})]
     #[test_case("!"        => LexerError{pos: 1, kind: LexerErrorKind::WrongTokenKind{expected: TokenKind::Eq},     char: None})]
     #[test_case("!a"       => LexerError{pos: 1, kind: LexerErrorKind::WrongTokenKind{expected: TokenKind::Eq},     char: Some(b'a')})]
-    #[test_case("&"        => LexerError{pos: 0, kind: LexerErrorKind::WrongTokenKind{expected: TokenKind::Custom}, char: Some(b'&')})]
-    #[test_case("äö€"      => LexerError{pos: 0, kind: LexerErrorKind::WrongTokenKind{expected: TokenKind::Custom}, char: Some("ä".as_bytes()[0])})]
-    #[test_case(".5"       => LexerError{pos: 0, kind: LexerErrorKind::WrongTokenKind{expected: TokenKind::Custom}, char: Some(b'.')})]
+    #[test_case("&"        => LexerError{pos: 0, kind: LexerErrorKind::WrongTokenKind{expected: TokenKind::Ident}, char: Some(b'&')})]
+    #[test_case("äö€"      => LexerError{pos: 0, kind: LexerErrorKind::WrongTokenKind{expected: TokenKind::Ident}, char: Some("ä".as_bytes()[0])})]
+    #[test_case(".5"       => LexerError{pos: 0, kind: LexerErrorKind::WrongTokenKind{expected: TokenKind::Ident}, char: Some(b'.')})]
     #[test_case(r#""abc"#  => LexerError{pos: 3, kind: LexerErrorKind::MissingClosingQuote(b'"'), char: Some(b'c')})]
     #[test_case(r#"""#     => LexerError{pos: 0, kind: LexerErrorKind::MissingClosingQuote(b'"'), char: Some(b'"')})]
     #[test_case(r#"'abc"#  => LexerError{pos: 3, kind: LexerErrorKind::MissingClosingQuote(b'\''), char: Some(b'c')})]
@@ -554,7 +555,7 @@ mod test {
         }
         assert_eq!(
             kinds,
-            [Not, LParen, Custom, Eq, Custom, Or, LParen, Custom, RParen, RParen]
+            [Not, LParen, Ident, Eq, Ident, Or, LParen, Ident, RParen, RParen]
         );
         // the whole input is consumed, not stopped at an unknown byte
         assert_eq!(lexer.pos, input.len());
@@ -574,7 +575,7 @@ mod test {
     #[test_case(And => "and")]
     #[test_case(Or => "or")]
     #[test_case(Not => "not")]
-    #[test_case(Custom => "custom")]
+    #[test_case(Ident => "ident")]
     #[test_case(LParen => "(")]
     #[test_case(RParen => ")")]
     #[test_case(Comma => ",")]
@@ -602,7 +603,7 @@ mod test {
         while let Ok(token) = lexer.next_token() {
             kinds.push(token.kind);
         }
-        assert_eq!(kinds, [Custom, Eq, Int]);
+        assert_eq!(kinds, [Ident, Eq, Int]);
         assert_eq!(lexer.pos, lexer.input.len());
     }
 
@@ -643,15 +644,15 @@ mod test {
         assert_eq!(
             tokens,
             [
-                (Custom, "x"),
+                (Ident, "x"),
                 (Ge, ">="),
                 (Int, "-3"),
                 (And, "and"),
-                (Custom, "y"),
+                (Ident, "y"),
                 (Lt, "<"),
                 (Float, "2.5"),
                 (Or, "or"),
-                (Custom, "z"),
+                (Ident, "z"),
                 (Between, "between"),
                 (Int, "1"),
                 (And, "and"),
@@ -683,14 +684,14 @@ mod test {
         assert_eq!(
             tokens,
             [
-                (Custom, "name"),
+                (Ident, "name"),
                 (Eq, "="),
                 (Text, "Paul"),
                 (Or, "or"),
-                (Custom, "name"),
+                (Ident, "name"),
                 (Like, "like"),
                 (Text, "P*"),
-                (Custom, "x"),
+                (Ident, "x"),
             ]
         );
     }
