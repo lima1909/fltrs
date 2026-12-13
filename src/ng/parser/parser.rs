@@ -131,9 +131,9 @@ pub enum Node<'a> {
 /// The result of [`parse`]: a flat tree.
 #[derive(Debug, PartialEq, Clone)]
 pub struct Ast<'a> {
-    nodes: Vec<Node<'a>>,
-    values: Vec<Value<'a>>,
-    root: NodeId,
+    pub(crate) nodes: Vec<Node<'a>>,
+    pub(crate) values: Vec<Value<'a>>,
+    pub(crate) root: NodeId,
 }
 
 impl<'a> Ast<'a> {
@@ -653,8 +653,8 @@ mod test {
     use test_case::test_case;
 
     // predicates
-    #[test_case("x = 1"                  => "(= x 1)")]
-    #[test_case("= 1"                    => "(= 1)")]
+    #[test_case("x = 1"                  => "(= x 1)" ; "x eq 1")]
+    #[test_case("= 1"                    => "(= 1)"   ; "eq 1")]
     #[test_case(" x!=-1 "                => "(!= x -1)")]
     #[test_case("x < 1.5"                => "(< x 1.5)")]
     #[test_case("x <= -0.25"             => "(<= x -0.25)")]
