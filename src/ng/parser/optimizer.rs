@@ -1,8 +1,9 @@
-//! Optimizer: rewrites the [`Ast`] of the parser into a [`Plan`], which is cheaper to execute.
+//! Optimizer: rewrites the [`Ast`] of the parser into an [`Ast`], which is cheaper to execute.
+//! It is optional: both trees have the same nodes and the same result.
 //!
 //! Rules (all in one pass over the tree):
-//! - `not` is pushed down to the predicates, so no `not` is left above `and` / `or`:
-//!   - double negative: `not not A` -> `A`
+//! - `not` is pushed down to the predicates, so no `not` is left above `and` / `or`.
+//!   A `not` is never built, it only flips a flag, so `not not A` is `A` for free:
 //!   - De Morgan: `not (A or B)` -> `not A and not B`, `not (A and B)` -> `not A or not B`
 //!   - inverted operator: `not (a < 5)` -> `a >= 5`, `not (a != 5)` -> `a = 5`, ...
 //! - nested `and` / `or` are flattened: `(A and B) and C` -> `and(A, B, C)`
@@ -11,75 +12,31 @@
 //! - constants are folded: `false and A` -> `false`, `true and A` -> `A`, ...
 //! - the children are ordered by the number of estimated matches (see [`Estimate`]):
 //!   `and` starts with the smallest set, `or` with the biggest.
+//!
+//! The inverted operator and the ranges are only correct, if an item has exactly one value
+//! for the path. For a list of values `[3, 7]` both are true: `a < 5` and `a >= 5`.
+//! That's why these rules are only used for a path with [`Estimate::can_invert`].
 
-use super::parser::{Ast, Node, NodeId, Op, Value};
+use super::parser::{Ast, Node, NodeId, Op, Predicate, Value};
 use std::cmp::{Ordering, Reverse};
-use std::fmt;
 
 /// Up to this number of children, an `and` / `or` is checked for duplicates and ranges.
 const MAX_PAIRWISE: usize = 64;
 
-/// Index of an [`Expr`] in the [`Plan`].
-pub type ExprId = u32;
-
-#[derive(Debug, PartialEq, Clone, Copy)]
-pub enum Expr<'a> {
-    /// Matches every item.
-    True,
-    /// Matches no item, like `a > 10 and a < 5`.
-    False,
-    /// Two or more children, see [`Plan::children`]. The most selective child is the first.
-    And { first: u32, len: u32 },
-    /// Two or more children, see [`Plan::children`].
-    Or { first: u32, len: u32 },
-    /// The child is always an [`Expr::Pred`], with an operator which can not be inverted.
-    Not(ExprId),
-    Predicate {
-        path: Option<&'a str>,
-        op: Op,
-        /// Position of the first value in [`Plan::values`].
-        val_pos: u32,
-        num_of_vals: u32,
-    },
-}
-
-/// The result of [`optimize`]: a flat tree, like the [`Ast`].
-#[derive(Debug, PartialEq, Clone)]
-pub struct Plan<'a> {
-    exprs: Vec<Expr<'a>>,
-    children: Vec<ExprId>,
-    values: Vec<Value<'a>>,
-    root: ExprId,
-}
-
-impl<'a> Plan<'a> {
-    #[inline]
-    pub fn root(&self) -> ExprId {
-        self.root
-    }
-
-    #[inline]
-    pub fn expr(&self, id: ExprId) -> &Expr<'a> {
-        &self.exprs[id as usize]
-    }
-
-    /// The children of an [`Expr::And`] or an [`Expr::Or`].
-    #[inline]
-    pub fn children(&self, first: u32, len: u32) -> &[ExprId] {
-        &self.children[first as usize..(first + len) as usize]
-    }
-
-    /// The values of an [`Expr::Pred`].
-    #[inline]
-    pub fn values(&self, first: u32, len: u32) -> &[Value<'a>] {
-        &self.values[first as usize..(first + len) as usize]
-    }
-}
-
-/// Estimates, how many items match a predicate. It is only used to compare predicates
-/// with each other, so every scale is possible (the number of items, a percentage, a rank).
+/// What the optimizer needs to know about the data.
 pub trait Estimate {
+    /// Estimates, how many items match a predicate. It is only used to compare predicates
+    /// with each other, so every scale is possible (the number of items, a percentage, a rank).
     fn estimate(&self, path: Option<&str>, op: Op, values: &[Value<'_>]) -> u64;
+
+    /// Is `not (a < 5)` the same as `a >= 5` for this path?
+    ///
+    /// This is only true, if every item has exactly one value for the path.
+    /// It must be `false` for a list of values or if the value can be missing.
+    /// With `false` a `not` stays in front of the predicate and no range is built.
+    fn can_invert(&self, _path: Option<&str>) -> bool {
+        true
+    }
 }
 
 /// The default [`Estimate`]: a rough guess, which knows only the operator.
@@ -99,54 +56,116 @@ impl Estimate for ByOp {
     }
 }
 
-pub fn optimize(ast: Ast<'_>) -> Plan<'_> {
+pub fn optimize(ast: Ast<'_>) -> Ast<'_> {
     optimize_with_estimate(ast, &ByOp)
 }
 
-pub fn optimize_with_estimate<'a, E: Estimate>(ast: Ast<'a>, estimate: &E) -> Plan<'a> {
+pub fn optimize_with_estimate<'a, E: Estimate>(ast: Ast<'a>, estimate: &E) -> Ast<'a> {
     let Ast {
         nodes,
+        children,
         values,
         root,
     } = ast;
 
     let mut optimizer = Optimizer {
         estimate,
-        exprs: Vec::with_capacity(nodes.len()),
-        matches: Vec::with_capacity(nodes.len()),
-        children: Vec::with_capacity(nodes.len()),
-        nodes,
+        // the optimized tree is (almost) never bigger
+        nodes: Vec::with_capacity(nodes.len()),
+        children: Vec::with_capacity(children.len()),
+        input_nodes: nodes,
+        input_children: children,
         values,
         todo: Vec::new(),
         scratch: Vec::new(),
     };
-    let root = optimizer.build(root, false);
+    let root = optimizer.build(root, false).id;
 
-    Plan {
-        exprs: optimizer.exprs,
+    Ast {
+        nodes: optimizer.nodes,
         children: optimizer.children,
         values: optimizer.values,
         root,
     }
 }
 
+/// `and` or `or`: both are built in the same way, only the constants and the order differ.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    And,
+    Or,
+}
+
+impl Kind {
+    /// RULE (De Morgan): a negated `and` is an `or` (with negated children) and vice versa.
+    fn negate_if(self, negate: bool) -> Self {
+        match (self, negate) {
+            (kind, false) => kind,
+            (Kind::And, true) => Kind::Or,
+            (Kind::Or, true) => Kind::And,
+        }
+    }
+
+    /// The child, which can be removed: `A and TRUE` -> `A`, `A or FALSE` -> `A`
+    fn neutral(self) -> Node<'static> {
+        match self {
+            Kind::And => Node::True,
+            Kind::Or => Node::False,
+        }
+    }
+
+    /// The child, which is already the result: `A and FALSE` -> `FALSE`, `A or TRUE` -> `TRUE`
+    fn absorbing(self) -> Node<'static> {
+        match self {
+            Kind::And => Node::False,
+            Kind::Or => Node::True,
+        }
+    }
+}
+
+/// A node of the input without the `not`s above it, they are folded into `negate`.
+enum Step<'a> {
+    /// `kind` is the kind after De Morgan, `negate` is for the children.
+    Junction {
+        kind: Kind,
+        first: u32,
+        len: u32,
+        negate: bool,
+    },
+    Predicate {
+        predicate: Predicate<'a>,
+        negate: bool,
+    },
+    /// [`Node::True`] or [`Node::False`], the `not`s are already applied.
+    Constant(Node<'static>),
+}
+
+/// A node, which is already built, with its estimated matches.
+#[derive(Clone, Copy)]
+struct Child {
+    id: NodeId,
+    matches: u64,
+}
+
 struct Optimizer<'a, 'e, E> {
-    /// The nodes of the `Ast`
-    nodes: Vec<Node<'a>>,
-    /// The values of the `Ast`, new values (`between`) are appended.
+    /// The nodes of the input.
+    input_nodes: Vec<Node<'a>>,
+    /// The children of the input.
+    input_children: Vec<NodeId>,
+    /// The values of the input, new values (`between`) are appended.
     values: Vec<Value<'a>>,
 
     estimate: &'e E,
 
-    exprs: Vec<Expr<'a>>,
-    /// The estimated matches for every `Expr` (same index as `exprs`).
-    matches: Vec<u64>,
-    children: Vec<ExprId>,
+    /// The nodes of the result.
+    nodes: Vec<Node<'a>>,
+    /// The children of the result.
+    children: Vec<NodeId>,
 
-    /// Stack of the nodes, which are not visited yet (shared by all `and` / `or`).
+    /// Stack of the input nodes, which are not visited yet (shared by all `and` / `or`).
     todo: Vec<(NodeId, bool)>,
     /// Stack of the children, which are collected for the current `and` / `or`.
-    scratch: Vec<ExprId>,
+    scratch: Vec<Child>,
 }
 
 impl<'a, E: Estimate> Optimizer<'a, '_, E> {
@@ -154,145 +173,175 @@ impl<'a, E: Estimate> Optimizer<'a, '_, E> {
     ///
     /// The recursion is only as deep as the nesting of the parentheses (limited by the parser),
     /// a long chain like `a and b and c and ...` is handled in a loop.
-    fn build(&mut self, mut id: NodeId, mut negate: bool) -> ExprId {
+    fn build(&mut self, id: NodeId, negate: bool) -> Child {
+        let step = self.resolve(id, negate);
+        self.emit(step)
+    }
+
+    /// Skips all `not`s: a `not` is never built, it only flips `negate`.
+    fn resolve(&self, mut id: NodeId, mut negate: bool) -> Step<'a> {
         loop {
-            match self.nodes[id as usize] {
-                // RULE: Not(Not(A)) -> A, the `not` is never built, only counted
+            match self.input_nodes[id as usize] {
                 Node::Not(child) => {
                     id = child;
                     negate = !negate;
                 }
-                // RULE (De Morgan): a negated `and` is an `or` with negated children
-                Node::And(..) => return self.junction(id, negate, !negate),
-                Node::Or(..) => return self.junction(id, negate, negate),
-                Node::Predicate {
-                    path,
-                    op,
-                    val_pos,
-                    num_of_vals,
-                } => return self.pred(path, op, val_pos, num_of_vals, negate),
+                Node::And { first, len } => {
+                    let kind = Kind::And.negate_if(negate);
+                    return Step::Junction {
+                        kind,
+                        first,
+                        len,
+                        negate,
+                    };
+                }
+                Node::Or { first, len } => {
+                    let kind = Kind::Or.negate_if(negate);
+                    return Step::Junction {
+                        kind,
+                        first,
+                        len,
+                        negate,
+                    };
+                }
+                Node::Predicate(predicate) => return Step::Predicate { predicate, negate },
+                // RULE: NOT(TRUE) -> FALSE, NOT(FALSE) -> TRUE
+                // the parser creates no constants, but the input can be already optimized
+                Node::True if negate => return Step::Constant(Node::False),
+                Node::False if negate => return Step::Constant(Node::True),
+                Node::True => return Step::Constant(Node::True),
+                Node::False => return Step::Constant(Node::False),
             }
         }
     }
 
-    fn pred(
-        &mut self,
-        path: Option<&'a str>,
-        op: Op,
-        val_pos: u32,
-        num_of_vals: u32,
-        negate: bool,
-    ) -> ExprId {
-        // RULE: NOT (A < B) -> A >= B, ...
-        let (op, not) = match (negate, op) {
-            (false, op) => (op, false),
-            (true, Op::Eq) => (Op::Neq, false),
-            (true, Op::Neq) => (Op::Eq, false),
-            (true, Op::Lt) => (Op::Ge, false),
-            (true, Op::Le) => (Op::Gt, false),
-            (true, Op::Gt) => (Op::Le, false),
-            (true, Op::Ge) => (Op::Lt, false),
-            (true, op) => (op, true),
-        };
-
-        let values = &self.values[val_pos as usize..(val_pos + num_of_vals) as usize];
-        let matches = self.estimate.estimate(path, op, values);
-        let pred = self.push_exprs_and_estimate(
-            Expr::Predicate {
-                path,
-                op,
-                val_pos,
-                num_of_vals,
-            },
-            matches,
-        );
-
-        if not {
-            // the real number of items is unknown, so a `not` is always a big set
-            self.push_exprs_and_estimate(Expr::Not(pred), u64::MAX - matches)
-        } else {
-            pred
+    fn emit(&mut self, step: Step<'a>) -> Child {
+        match step {
+            Step::Junction {
+                kind,
+                first,
+                len,
+                negate,
+            } => self.junction(kind, first, len, negate),
+            Step::Predicate { predicate, negate } => self.predicate(predicate, negate),
+            Step::Constant(node) => self.constant(node),
         }
     }
 
-    /// Builds an `and` (`is_and`) or an `or` with all its children, also the children of nested
-    /// nodes of the same kind: `(A and B) and (C and D)` -> `and(A, B, C, D)`.
-    fn junction(&mut self, id: NodeId, negate: bool, is_and: bool) -> ExprId {
+    fn predicate(&mut self, predicate: Predicate<'a>, negate: bool) -> Child {
+        // RULE: NOT (A < B) -> A >= B, ...
+        let inverse = if negate && self.estimate.can_invert(predicate.path) {
+            inverse(predicate.op)
+        } else {
+            None
+        };
+        // without an inverse, the `not` stays in front of the predicate
+        let needs_not = negate && inverse.is_none();
+        let predicate = Predicate {
+            op: inverse.unwrap_or(predicate.op),
+            ..predicate
+        };
+
+        let values = &self.values[predicate.values()];
+        let matches = self.estimate.estimate(predicate.path, predicate.op, values);
+        let child = self.push(Node::Predicate(predicate), matches);
+
+        if needs_not {
+            // the real number of items is unknown, so a `not` is always a big set
+            self.push(Node::Not(child.id), u64::MAX - matches)
+        } else {
+            child
+        }
+    }
+
+    /// Puts the children of an input node on the stack.
+    fn push_todo(&mut self, first: u32, len: u32, negate: bool) {
+        let children = &self.input_children[first as usize..(first + len) as usize];
+        // reversed, because it is a stack: so the order of the query is preserved
+        self.todo
+            .extend(children.iter().rev().map(|id| (*id, negate)));
+    }
+
+    /// Builds an `and` / `or` with all its children, also the children of nested nodes
+    /// of the same kind: `(A and B) and (C and D)` -> `and(A, B, C, D)`.
+    fn junction(&mut self, kind: Kind, first: u32, len: u32, negate: bool) -> Child {
         let todo_start = self.todo.len();
         let start = self.scratch.len();
-        let mut decided = false;
 
-        self.todo.push((id, negate));
+        self.push_todo(first, len, negate);
         while self.todo.len() > todo_start {
             let (id, negate) = self.todo.pop().unwrap();
-            match self.nodes[id as usize] {
-                Node::Not(child) => self.todo.push((child, !negate)),
-                // same kind: the children are my children (right first, to keep the order)
-                Node::And(left, right) if is_and != negate => {
-                    self.todo.push((right, negate));
-                    self.todo.push((left, negate));
-                }
-                Node::Or(left, right) if is_and == negate => {
-                    self.todo.push((right, negate));
-                    self.todo.push((left, negate));
-                }
-                _ => {
-                    let child = self.build(id, negate);
-                    match (self.exprs[child as usize], is_and) {
-                        // RULE: A and TRUE -> A, A or FALSE -> A
-                        (Expr::True, true) | (Expr::False, false) => {}
-                        // RULE: A and FALSE -> FALSE, A or TRUE -> TRUE
-                        (Expr::False, true) | (Expr::True, false) => {
-                            decided = true;
-                            break;
-                        }
-                        _ => self.scratch.push(child),
+            match self.resolve(id, negate) {
+                // RULE (flatten): the children of the same kind are my children
+                Step::Junction {
+                    kind: nested,
+                    first,
+                    len,
+                    negate,
+                } if nested == kind => self.push_todo(first, len, negate),
+                step => {
+                    let child = self.emit(step);
+                    let node = self.nodes[child.id as usize];
+                    // RULE: A and FALSE -> FALSE, A or TRUE -> TRUE
+                    if node == kind.absorbing() {
+                        self.todo.truncate(todo_start);
+                        self.scratch.truncate(start);
+                        return child;
+                    }
+                    // RULE: A and TRUE -> A, A or FALSE -> A
+                    if node != kind.neutral() {
+                        self.scratch.push(child);
                     }
                 }
             }
         }
-        self.todo.truncate(todo_start);
 
         // every child is compared with every other child, that is too expensive for huge queries
-        if !decided && self.scratch.len() - start <= MAX_PAIRWISE {
+        if self.scratch.len() - start <= MAX_PAIRWISE {
             self.remove_duplicates(start);
-            if is_and {
-                decided = self.merge_ranges(start);
+            if kind == Kind::And && self.merge_ranges(start) == Ranges::Impossible {
+                self.scratch.truncate(start);
+                return self.constant(Node::False);
             }
         }
-        if decided {
-            self.scratch.truncate(start);
-            return self.constant(!is_and);
-        }
 
-        let len = self.scratch.len() - start;
-        match len {
+        self.finish(kind, start)
+    }
+
+    /// Moves the collected children (`scratch[start..]`) into the result.
+    fn finish(&mut self, kind: Kind, start: usize) -> Child {
+        match self.scratch.len() - start {
             // all children are removed: `TRUE and TRUE` or `FALSE or FALSE`
-            0 => self.constant(is_and),
+            0 => self.constant(kind.neutral()),
             1 => self.scratch.pop().unwrap(),
-            _ => {
-                let matches = &self.matches;
+            len => {
                 let children = &mut self.scratch[start..];
                 // stable: with the same estimation, the order of the query is preserved
-                let estimated = if is_and {
-                    children.sort_by_key(|c| matches[*c as usize]);
-                    matches[children[0] as usize]
-                } else {
-                    children.sort_by_key(|c| Reverse(matches[*c as usize]));
-                    children
-                        .iter()
-                        .fold(0u64, |sum, c| sum.saturating_add(matches[*c as usize]))
+                let matches = match kind {
+                    // the smallest set first, the result can not be bigger
+                    Kind::And => {
+                        children.sort_by_key(|c| c.matches);
+                        children[0].matches
+                    }
+                    // the biggest set first, the result can be the sum of all
+                    Kind::Or => {
+                        children.sort_by_key(|c| Reverse(c.matches));
+                        children
+                            .iter()
+                            .fold(0u64, |sum, c| sum.saturating_add(c.matches))
+                    }
                 };
 
                 let first = self.children.len() as u32;
-                self.children.extend(self.scratch.drain(start..));
+                self.children
+                    .extend(self.scratch.drain(start..).map(|c| c.id));
+
                 let len = len as u32;
-                let expr = if is_and {
-                    Expr::And { first, len }
-                } else {
-                    Expr::Or { first, len }
+                let node = match kind {
+                    Kind::And => Node::And { first, len },
+                    Kind::Or => Node::Or { first, len },
                 };
-                self.push_exprs_and_estimate(expr, estimated)
+                self.push(node, matches)
             }
         }
     }
@@ -303,7 +352,7 @@ impl<'a, E: Estimate> Optimizer<'a, '_, E> {
         while i < self.scratch.len() {
             let mut j = i + 1;
             while j < self.scratch.len() {
-                if self.same(self.scratch[i], self.scratch[j]) {
+                if self.same(self.scratch[i].id, self.scratch[j].id) {
                     self.scratch.remove(j);
                 } else {
                     j += 1;
@@ -314,94 +363,82 @@ impl<'a, E: Estimate> Optimizer<'a, '_, E> {
     }
 
     /// Only predicates are compared, a nested `and` / `or` is never the same.
-    fn same(&self, a: ExprId, b: ExprId) -> bool {
-        match (self.exprs[a as usize], self.exprs[b as usize]) {
-            (Expr::Not(a), Expr::Not(b)) => self.same(a, b),
-            (
-                Expr::Predicate {
-                    path: path_a,
-                    op: op_a,
-                    val_pos: first_a,
-                    num_of_vals: len_a,
-                },
-                Expr::Predicate {
-                    path: path_b,
-                    op: op_b,
-                    val_pos: first_b,
-                    num_of_vals: len_b,
-                },
-            ) => {
-                path_a == path_b
-                    && op_a == op_b
-                    && self.values[first_a as usize..(first_a + len_a) as usize]
-                        == self.values[first_b as usize..(first_b + len_b) as usize]
+    fn same(&self, a: NodeId, b: NodeId) -> bool {
+        match (self.nodes[a as usize], self.nodes[b as usize]) {
+            (Node::Not(a), Node::Not(b)) => self.same(a, b),
+            (Node::Predicate(a), Node::Predicate(b)) => {
+                a.path == b.path
+                    && a.op == b.op
+                    && self.values[a.values()] == self.values[b.values()]
             }
             _ => false,
         }
     }
 
-    /// Looks in the children of an `and` for a lower and an upper bound of the same path.
+    /// Looks in the children of an `and` (`scratch[start..]`) for a lower and an upper bound
+    /// of the same path.
     ///
     /// RULE: A >= X and A <= Y -> A between X and Y
-    /// RULE: A > 10 and A < 5 -> FALSE, in this case the result is `true`
-    fn merge_ranges(&mut self, start: usize) -> bool {
+    /// RULE: A > 10 and A < 5 -> FALSE
+    fn merge_ranges(&mut self, start: usize) -> Ranges {
         let mut i = start;
         while i < self.scratch.len() {
-            let mut j = i + 1;
-            while j < self.scratch.len() {
-                let (Some(a), Some(b)) = (self.bound(self.scratch[i]), self.bound(self.scratch[j]))
-                else {
-                    j += 1;
-                    continue;
-                };
-                // one must be the lower and the other the upper bound
-                let (lower, upper) = if a.is_lower { (a, b) } else { (b, a) };
-                if a.path != b.path || a.is_lower == b.is_lower {
-                    j += 1;
-                    continue;
-                }
+            // the most children are not a bound, so the inner loop is skipped
+            if let Some(a) = self.bound(self.scratch[i].id) {
+                let mut j = i + 1;
+                while j < self.scratch.len() {
+                    let pair = match self.bound(self.scratch[j].id) {
+                        // one must be the lower and the other the upper bound
+                        Some(b) if a.path == b.path && a.is_lower != b.is_lower => {
+                            if a.is_lower {
+                                range(a, b)
+                            } else {
+                                range(b, a)
+                            }
+                        }
+                        _ => Range::Open,
+                    };
 
-                let inclusive = lower.inclusive && upper.inclusive;
-                match compare(lower.value, upper.value) {
-                    Some(Ordering::Greater) => return true,
-                    Some(Ordering::Equal) if !inclusive => return true,
-                    Some(_) if inclusive => {
-                        let first = self.values.len() as u32;
-                        self.values.push(lower.value);
-                        self.values.push(upper.value);
-
-                        let (path, op) = (lower.path, Op::Between);
-                        let values = &self.values[first as usize..];
-                        let matches = self.estimate.estimate(path, op, values);
-                        let len = 2;
-                        self.scratch[i] = self.push_exprs_and_estimate(
-                            Expr::Predicate {
-                                path,
-                                op,
-                                val_pos: first,
-                                num_of_vals: len,
-                            },
-                            matches,
-                        );
-                        self.scratch.remove(j);
-                        // `i` is not a bound anymore
-                        break;
+                    match pair {
+                        Range::Open => j += 1,
+                        Range::Impossible => return Ranges::Impossible,
+                        Range::Between(lower, upper) => {
+                            self.scratch[i] = self.between(a.path, lower, upper);
+                            self.scratch.remove(j);
+                            // `i` is not a bound anymore
+                            break;
+                        }
                     }
-                    _ => j += 1,
                 }
             }
             i += 1;
         }
-        false
+        Ranges::Possible
     }
 
-    fn bound(&self, id: ExprId) -> Option<Bound<'a>> {
-        let Expr::Predicate {
+    fn between(&mut self, path: Option<&'a str>, lower: Value<'a>, upper: Value<'a>) -> Child {
+        let predicate = Predicate {
+            path,
+            op: Op::Between,
+            val_pos: self.values.len() as u32,
+            num_of_vals: 2,
+        };
+        self.values.push(lower);
+        self.values.push(upper);
+
+        let values = &self.values[predicate.values()];
+        let matches = self.estimate.estimate(path, predicate.op, values);
+        self.push(Node::Predicate(predicate), matches)
+    }
+
+    /// `a > 5` is a lower bound and `a <= 5` is an upper bound, if the path can be inverted.
+    fn bound(&self, id: NodeId) -> Option<Bound<'a>> {
+        let Node::Predicate(Predicate {
             path,
             op,
-            val_pos: first,
+            val_pos,
             num_of_vals: 1,
-        } = self.exprs[id as usize]
+        }) = self.nodes[id as usize]
         else {
             return None;
         };
@@ -412,28 +449,51 @@ impl<'a, E: Estimate> Optimizer<'a, '_, E> {
             Op::Le => (false, true),
             _ => return None,
         };
+        // with more than one value per item, two bounds are not a range: [3, 12] matches
+        // `a > 10 and a < 5`
+        if !self.estimate.can_invert(path) {
+            return None;
+        }
         Some(Bound {
             path,
-            value: self.values[first as usize],
+            value: self.values[val_pos as usize],
             is_lower,
             inclusive,
         })
     }
 
-    fn constant(&mut self, value: bool) -> ExprId {
-        if value {
-            self.push_exprs_and_estimate(Expr::True, u64::MAX)
-        } else {
-            self.push_exprs_and_estimate(Expr::False, 0)
-        }
+    /// `node` is [`Node::True`] or [`Node::False`].
+    fn constant(&mut self, node: Node<'static>) -> Child {
+        let matches = if node == Node::True { u64::MAX } else { 0 };
+        self.push(node, matches)
     }
 
-    fn push_exprs_and_estimate(&mut self, expr: Expr<'a>, matches: u64) -> ExprId {
-        let id: ExprId = self.exprs.len() as u32;
-        self.exprs.push(expr);
-        self.matches.push(matches);
-        id
+    fn push(&mut self, node: Node<'a>, matches: u64) -> Child {
+        let id = self.nodes.len() as NodeId;
+        self.nodes.push(node);
+        Child { id, matches }
     }
+}
+
+/// `not (a < 5)` -> `a >= 5`, `None` for an operator without an inverse.
+fn inverse(op: Op) -> Option<Op> {
+    Some(match op {
+        Op::Eq => Op::Neq,
+        Op::Neq => Op::Eq,
+        Op::Lt => Op::Ge,
+        Op::Le => Op::Gt,
+        Op::Gt => Op::Le,
+        Op::Ge => Op::Lt,
+        _ => return None,
+    })
+}
+
+/// The result of [`Optimizer::merge_ranges`].
+#[derive(PartialEq)]
+enum Ranges {
+    Possible,
+    /// One range matches nothing, so the whole `and` is `FALSE`.
+    Impossible,
 }
 
 #[derive(Clone, Copy)]
@@ -442,6 +502,26 @@ struct Bound<'a> {
     value: Value<'a>,
     is_lower: bool,
     inclusive: bool,
+}
+
+/// What a lower and an upper bound of the same path are together.
+enum Range<'a> {
+    /// `a >= 1 and a <= 5`
+    Between(Value<'a>, Value<'a>),
+    /// `a > 10 and a < 5`
+    Impossible,
+    /// Not comparable (only numbers are) or exclusive (`a > 1 and a < 5`): nothing to do.
+    Open,
+}
+
+fn range<'a>(lower: Bound<'a>, upper: Bound<'a>) -> Range<'a> {
+    let inclusive = lower.inclusive && upper.inclusive;
+    match compare(lower.value, upper.value) {
+        Some(Ordering::Greater) => Range::Impossible,
+        Some(Ordering::Equal) if !inclusive => Range::Impossible,
+        Some(_) if inclusive => Range::Between(lower.value, upper.value),
+        _ => Range::Open,
+    }
 }
 
 /// Compares only numbers, `None` for all other values (and for `NaN`).
@@ -455,67 +535,19 @@ fn compare(a: Value<'_>, b: Value<'_>) -> Option<Ordering> {
     }
 }
 
-/// Shows the plan as S-expression: `(and a = 1 (or b > 2 (not c like "x")))`.
-impl fmt::Display for Plan<'_> {
-    fn fmt(&self, fm: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.fmt_expr(self.root, fm)
-    }
-}
-
-impl Plan<'_> {
-    fn fmt_expr(&self, id: ExprId, fm: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self.expr(id) {
-            Expr::True => fm.write_str("true"),
-            Expr::False => fm.write_str("false"),
-            Expr::And { first, len } => self.fmt_children("and", first, len, fm),
-            Expr::Or { first, len } => self.fmt_children("or", first, len, fm),
-            Expr::Not(child) => {
-                fm.write_str("(not ")?;
-                self.fmt_expr(child, fm)?;
-                fm.write_str(")")
-            }
-            Expr::Predicate {
-                path,
-                op,
-                val_pos: first,
-                num_of_vals: len,
-            } => {
-                if let Some(path) = path {
-                    write!(fm, "{path} ")?;
-                }
-                fm.write_fmt(format_args!("{op}"))?;
-                self.values(first, len)
-                    .iter()
-                    .for_each(|v| write!(fm, " {v}").unwrap());
-                Ok(())
-            }
-        }
-    }
-
-    fn fmt_children(
-        &self,
-        name: &str,
-        first: u32,
-        len: u32,
-        fm: &mut fmt::Formatter<'_>,
-    ) -> fmt::Result {
-        write!(fm, "({name}")?;
-        for child in self.children(first, len) {
-            fm.write_str(" ")?;
-            self.fmt_expr(*child, fm)?;
-        }
-        fm.write_str(")")
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::lexer::MAX_INPUT_LEN;
     use super::super::parser::{parse, parse_with_custom_ops};
     use super::*;
     use test_case::test_case;
 
     fn plan(input: &str) -> String {
-        optimize(parse(input).unwrap()).to_string()
+        let optimized = optimize(parse(input).unwrap());
+        // the result of the optimizer is stable: there is nothing left to do
+        let plan = optimized.to_string();
+        assert_eq!(plan, optimize(optimized).to_string(), "{input}");
+        plan
     }
 
     #[test_case("a = 1", "a = 1"; "nothing to do")]
@@ -613,6 +645,33 @@ mod tests {
         );
     }
 
+    /// `tags` is a list of values, so it can not be inverted
+    struct Tags;
+
+    impl Estimate for Tags {
+        fn estimate(&self, path: Option<&str>, op: Op, values: &[Value<'_>]) -> u64 {
+            ByOp.estimate(path, op, values)
+        }
+
+        fn can_invert(&self, path: Option<&str>) -> bool {
+            path != Some("tags")
+        }
+    }
+
+    #[test_case("not tags < 5", "(not tags < 5)"; "not lt")]
+    #[test_case("not tags = 5", "(not tags = 5)"; "not eq")]
+    #[test_case("not not tags < 5", "tags < 5"; "double negative")]
+    #[test_case("not (tags < 5 or a < 5)", "(and a >= 5 (not tags < 5))"; "de morgan")]
+    #[test_case("tags >= 1 and tags <= 5", "(and tags >= 1 tags <= 5)"; "no between")]
+    #[test_case("tags > 10 and tags < 5", "(and tags > 10 tags < 5)"; "not impossible")]
+    #[test_case("not tags < 1 and not tags > 5", "(and (not tags < 1) (not tags > 5))"; "no between after not")]
+    #[test_case("tags > 10 and tags > 10", "tags > 10"; "duplicates are still removed")]
+    #[test_case("a >= 1 and tags > 3 and a <= 5", "(and a between 1 5 tags > 3)"; "other paths are not affected")]
+    fn can_not_invert(input: &str, expected: &str) {
+        let ast = parse(input).unwrap();
+        assert_eq!(expected, optimize_with_estimate(ast, &Tags).to_string());
+    }
+
     #[test]
     fn custom_op() {
         let ast = parse_with_custom_ops("not name starts_with 'P'", &["starts_with"]).unwrap();
@@ -621,41 +680,51 @@ mod tests {
 
     #[test]
     fn long_chain() {
-        // must not overflow the stack
-        let mut input = String::from("a0 = 0");
-        for i in 1..100_000 {
-            input.push_str(&format!(" and a{i} = {i}"));
+        // must not overflow the stack: the longest chain, which fits into the input
+        // (`a=1` has only 3 bytes, but the same predicates would be removed as duplicates)
+        let mut input = String::from("a0=0");
+        let mut len = 1;
+        loop {
+            let next = format!(" and a{len}={len}");
+            if input.len() + next.len() > MAX_INPUT_LEN {
+                break;
+            }
+            input.push_str(&next);
+            len += 1;
         }
+        assert!(len > 4_000, "{len}");
+
         let plan = optimize(parse(&input).unwrap());
-        assert_eq!(
-            Expr::And {
-                first: 0,
-                len: 100_000
-            },
-            *plan.expr(plan.root())
-        );
+        assert_eq!(Node::And { first: 0, len }, *plan.node(plan.root()));
     }
 
     #[test]
-    fn plan_api() {
-        let plan = optimize(parse("a = 1 and b in (2, 3)").unwrap());
-        let Expr::And { first, len } = *plan.expr(plan.root()) else {
+    fn ast_api() {
+        let ast = optimize(parse("a = 1 and b in (2, 3)").unwrap());
+        let Node::And { first, len } = *ast.node(ast.root()) else {
             panic!("expected and");
         };
-        let children = plan.children(first, len);
+        let children = ast.children(first, len);
         assert_eq!(2, children.len());
 
-        let Expr::Predicate {
-            path,
-            op,
-            val_pos: first,
-            num_of_vals: len,
-        } = *plan.expr(children[1])
-        else {
-            panic!("expected pred");
+        let Node::Predicate(predicate) = *ast.node(children[1]) else {
+            panic!("expected predicate");
         };
-        assert_eq!(Some("b"), path);
-        assert_eq!(Op::In, op);
-        assert_eq!([Value::Int(2), Value::Int(3)], plan.values(first, len));
+        assert_eq!(Some("b"), predicate.path);
+        assert_eq!(Op::In, predicate.op);
+        assert_eq!([Value::Int(2), Value::Int(3)], ast.values(&predicate));
+    }
+
+    #[test_case(Node::True, "false"; "not true")]
+    #[test_case(Node::False, "true"; "not false")]
+    fn not_constant(constant: Node<'static>, expected: &str) {
+        // the parser creates no constants, so the tree is built by hand: not <constant>
+        let ast = Ast {
+            nodes: vec![constant, Node::Not(0)],
+            children: vec![],
+            values: vec![],
+            root: 1,
+        };
+        assert_eq!(expected, optimize(ast).to_string());
     }
 }

@@ -15,16 +15,14 @@
 //! ```
 //!
 //! Why it is fast:
-//! - The AST is flat: all nodes are in one `Vec`, all values in a second one.
-//!   A node refers to its children by index, so there is no `Box` per node.
+//! - The AST is flat: all nodes are in one `Vec`, the children of `and` / `or` in a second one
+//!   and all values in a third one. A node refers to its children by index, so there is
+//!   no `Box` per node.
 //! - Nothing is copied: paths and texts are slices of the input.
 //! - One token lookahead, no backtracking: every token is lexed exactly once.
 //! - The error path is marked as cold.
-use super::lexer::{Lexer, LexerError, LexerErrorKind, Token, TokenKind};
+use super::lexer::{Lexer, Token, TokenError, TokenKind, MAX_INPUT_LEN};
 use std::fmt;
-
-/// Max nesting of `(` and `not`, protects the stack against inputs like `((((((...`.
-const MAX_DEPTH: u32 = 128;
 
 #[repr(u8)]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -108,30 +106,58 @@ impl fmt::Display for Value<'_> {
     }
 }
 
+/// One condition: `name = 'Paul'`, `age between 18 and 67` or `> 5`
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub struct Predicate<'a> {
+    /// `None` means the item itself: `> 5`
+    pub path: Option<&'a str>,
+    // like: `=`, `>`, `<`, ...
+    pub op: Op,
+    /// Position of the first value, see [`Ast::values`].
+    pub val_pos: u32,
+    /// Number of the values: `in`: 1.., `between`: 2, otherwise 1
+    pub num_of_vals: u32,
+}
+
+impl Predicate<'_> {
+    /// The positions of the values in the values of the [`Ast`].
+    #[inline]
+    pub(crate) fn values(&self) -> std::ops::Range<usize> {
+        self.val_pos as usize..(self.val_pos + self.num_of_vals) as usize
+    }
+}
+
 /// Index of a [`Node`] in the [`Ast`].
 pub type NodeId = u32;
 
+/// A node of the [`Ast`]. The parser and the optimizer use the same nodes,
+/// so a query can be executed with or without the optimizer.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Node<'a> {
-    And(NodeId, NodeId),
-    Or(NodeId, NodeId),
-    Not(NodeId),
-    Predicate {
-        /// `None` means the item itself: `> 5`
-        path: Option<&'a str>,
-        // like: `=`, `>`, `<`, ...
-        op: Op,
-        /// Position of the first value in [`Ast::values`].
-        val_pos: u32,
-        /// Number of the values: `in`: 1.., `between`: 2, otherwise 1
-        num_of_vals: u32,
+    /// Matches every item. Only the optimizer creates it.
+    True,
+    /// Matches no item, like `a > 10 and a < 5`. Only the optimizer creates it.
+    False,
+    /// Two or more children, see [`Ast::children`].
+    And {
+        first: u32,
+        len: u32,
     },
+    /// Two or more children, see [`Ast::children`].
+    Or {
+        first: u32,
+        len: u32,
+    },
+    Not(NodeId),
+    Predicate(Predicate<'a>),
 }
 
 /// The result of [`parse`]: a flat tree.
 #[derive(Debug, PartialEq, Clone)]
 pub struct Ast<'a> {
     pub(crate) nodes: Vec<Node<'a>>,
+    /// The children of all [`Node::And`] and [`Node::Or`].
+    pub(crate) children: Vec<NodeId>,
     pub(crate) values: Vec<Value<'a>>,
     pub(crate) root: NodeId,
 }
@@ -147,49 +173,62 @@ impl<'a> Ast<'a> {
         &self.nodes[id as usize]
     }
 
-    /// The values of a [`Node::Pred`].
+    /// The children of a [`Node::And`] or a [`Node::Or`].
     #[inline]
-    pub fn values(&self, val_pos: u32, num_of_vals: u32) -> &[Value<'a>] {
-        &self.values[val_pos as usize..(val_pos + num_of_vals) as usize]
+    pub fn children(&self, first: u32, len: u32) -> &[NodeId] {
+        &self.children[first as usize..(first + len) as usize]
     }
 
-    /// Renders the tree as S-expression: `(and (= x 1) (not (> 2)))`
-    pub fn render(&self, id: NodeId, out: &mut String) {
-        use std::fmt::Write;
+    /// The values of a [`Node::Predicate`].
+    #[inline]
+    pub fn values(&self, predicate: &Predicate<'a>) -> &[Value<'a>] {
+        &self.values[predicate.values()]
+    }
 
+    fn fmt_node(&self, id: NodeId, fm: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self.node(id) {
-            Node::And(l, r) | Node::Or(l, r) => {
-                out.push_str(if matches!(self.node(id), Node::And(..)) {
-                    "(and "
-                } else {
-                    "(or "
-                });
-                self.render(l, out);
-                out.push(' ');
-                self.render(r, out);
-                out.push(')');
+            Node::True => fm.write_str("true"),
+            Node::False => fm.write_str("false"),
+            Node::And { first, len } => self.fmt_children("and", first, len, fm),
+            Node::Or { first, len } => self.fmt_children("or", first, len, fm),
+            Node::Not(child) => {
+                fm.write_str("(not ")?;
+                self.fmt_node(child, fm)?;
+                fm.write_str(")")
             }
-            Node::Not(n) => {
-                out.push_str("(not ");
-                self.render(n, out);
-                out.push(')');
-            }
-            Node::Predicate {
-                path,
-                op,
-                val_pos: first,
-                num_of_vals: len,
-            } => {
-                write!(out, "({op}").unwrap();
-                if let Some(path) = path {
-                    write!(out, " {path}").unwrap();
+            Node::Predicate(predicate) => {
+                if let Some(path) = predicate.path {
+                    write!(fm, "{path} ")?;
                 }
-                self.values(first, len)
-                    .iter()
-                    .for_each(|v| write!(out, " {v}").unwrap());
-                out.push(')');
+                write!(fm, "{}", predicate.op)?;
+                for value in self.values(&predicate) {
+                    write!(fm, " {value}")?;
+                }
+                Ok(())
             }
         }
+    }
+
+    fn fmt_children(
+        &self,
+        name: &str,
+        first: u32,
+        len: u32,
+        fm: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        write!(fm, "({name}")?;
+        for child in self.children(first, len) {
+            fm.write_str(" ")?;
+            self.fmt_node(*child, fm)?;
+        }
+        fm.write_str(")")
+    }
+}
+
+/// Shows the tree as S-expression: `(and a = 1 (or b > 2 (not c like 'x')))`.
+impl fmt::Display for Ast<'_> {
+    fn fmt(&self, fm: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_node(self.root, fm)
     }
 }
 
@@ -201,8 +240,10 @@ pub enum ErrorKind {
     UnknownOp,
     InvalidNumber,
     TooDeep,
+    /// The input is longer than [`MAX_INPUT_LEN`] bytes.
+    TooLong,
     /// The input is not a valid token, e.g. an unknown character or a text without closing quote.
-    Lexer(LexerError),
+    Lexer(TokenError),
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -215,7 +256,8 @@ pub struct ParseError {
     pub found: Option<TokenKind>,
     pub kind: ErrorKind,
     /// A copy of the input, to show the position of the error. It is only created in the
-    /// case of an error and it is empty, if the error was not created by [`parse`].
+    /// case of an error and it is empty, if the error was not created by [`parse`] or
+    /// if the input is too long.
     input: Box<str>,
 }
 
@@ -228,7 +270,10 @@ impl ParseError {
     #[cold]
     #[inline(never)]
     fn with_input(mut self, input: &str) -> Self {
-        self.input = input.into();
+        // an input, which is too long, is not copied and not shown
+        if self.kind != ErrorKind::TooLong {
+            self.input = input.into();
+        }
         self
     }
 
@@ -289,7 +334,12 @@ impl fmt::Display for ParseError {
             ErrorKind::UnknownOp => write!(fm, "unknown operator at position {pos}"),
             ErrorKind::InvalidNumber => write!(fm, "invalid number at position {pos}"),
             ErrorKind::TooDeep => write!(fm, "nesting is too deep at position {pos}"),
-            ErrorKind::Lexer(err) => err.fmt(fm),
+            ErrorKind::TooLong => write!(
+                fm,
+                "the input is too long: {len} bytes, the maximum is {MAX_INPUT_LEN} bytes",
+                len = self.end
+            ),
+            ErrorKind::Lexer(err) => write!(fm, "{err} at position {pos}"),
         }?;
 
         if self.input.is_empty() {
@@ -305,21 +355,6 @@ impl std::error::Error for ParseError {
         match &self.kind {
             ErrorKind::Lexer(err) => Some(err),
             _ => None,
-        }
-    }
-}
-
-impl From<LexerError> for ParseError {
-    #[cold]
-    #[inline(never)]
-    fn from(err: LexerError) -> Self {
-        Self {
-            pos: err.pos,
-            // the lexer reports only one position: the marker shows this character
-            end: err.pos + 1,
-            found: None,
-            kind: ErrorKind::Lexer(err),
-            input: Box::default(),
         }
     }
 }
@@ -355,7 +390,7 @@ pub fn parse_with_custom_ops<'a>(
 fn parse_inner<'a>(input: &'a str, custom_ops: &'a [&'static str]) -> Result<Ast<'a>> {
     let mut parser = Parser::new(input, custom_ops)?;
     // starts with expr: or
-    let root = parser.parse_or()?;
+    let root = parser.parse_expr()?;
 
     if parser.current_token.is_some() {
         // for example x = 1 y = 2 -> expect an and after x = 1
@@ -366,10 +401,14 @@ fn parse_inner<'a>(input: &'a str, custom_ops: &'a [&'static str]) -> Result<Ast
 
     Ok(Ast {
         nodes: parser.nodes,
+        children: parser.children,
         values: parser.values,
         root,
     })
 }
+
+/// Max nesting of `(` and `not`, protects the stack against inputs like `((((((...`.
+const MAX_DEPTH: u32 = 128;
 
 struct Parser<'a> {
     input: &'a str,
@@ -379,13 +418,23 @@ struct Parser<'a> {
     current_token: Option<Token>,
 
     nodes: Vec<Node<'a>>,
+    children: Vec<NodeId>,
     values: Vec<Value<'a>>,
+    /// Stack of the children, which are collected for the current `and` / `or`.
+    /// A nested `and` / `or` is finished first, so the children can not be
+    /// collected directly in `children`.
+    scratch: Vec<NodeId>,
 
     depth: u32,
 }
 
 impl<'a> Parser<'a> {
     fn new(input: &'a str, custom_ops: &'a [&'static str]) -> Result<Self> {
+        // the lexer panics for an input, which is too long
+        if input.len() > MAX_INPUT_LEN {
+            return Err(Self::create_toolongerror(input));
+        }
+
         let mut parser = Self {
             input,
             custom_ops,
@@ -394,6 +443,9 @@ impl<'a> Parser<'a> {
             // enough for the most queries without growing
             nodes: Vec::with_capacity(16),
             values: Vec::with_capacity(16),
+            // a query with only one predicate needs no children
+            children: Vec::new(),
+            scratch: Vec::new(),
             depth: 0,
         };
 
@@ -404,40 +456,61 @@ impl<'a> Parser<'a> {
 
     #[inline(always)]
     fn next_token(&mut self) -> Result<()> {
-        match self.lexer.next_token() {
-            Ok(tok) => self.current_token = Some(tok),
-            Err(err) => {
-                // the end of the input is not an error for the parser
-                if !matches!(err.kind, LexerErrorKind::Eof) {
-                    return Err(err.into());
-                }
-                self.current_token = None;
-            }
+        let tok = self.lexer.next_token();
+        match tok.kind() {
+            TokenKind::Eof => self.current_token = None,
+            TokenKind::Error(error) => return Err(Self::create_lexererror(tok, error)),
+            _ => self.current_token = Some(tok),
         }
         Ok(())
     }
 
     /// expr := and ( "or" and )*
-    fn parse_or(&mut self) -> Result<NodeId> {
+    fn parse_expr(&mut self) -> Result<NodeId> {
         // the rule: AND before OR
-        let mut left = self.parse_and()?;
+        let first_child = self.parse_and()?;
+        if self.get_tokenkind() != Some(TokenKind::Or) {
+            return Ok(first_child);
+        }
+
+        // all children of the chain `a or b or c` are collected for one node
+        let start = self.scratch.len();
+        self.scratch.push(first_child);
         while self.get_tokenkind() == Some(TokenKind::Or) {
             self.next_token()?;
-            let right = self.parse_and()?;
-            left = self.push(Node::Or(left, right));
+            let child = self.parse_and()?;
+            self.scratch.push(child);
         }
-        Ok(left)
+
+        let (first, len) = self.push_children(start);
+        Ok(self.push(Node::Or { first, len }))
     }
 
     /// and := unary ( "and" unary )*
     fn parse_and(&mut self) -> Result<NodeId> {
-        let mut left = self.parse_unary()?;
+        let first_child = self.parse_unary()?;
+        if self.get_tokenkind() != Some(TokenKind::And) {
+            return Ok(first_child);
+        }
+
+        let start = self.scratch.len();
+        self.scratch.push(first_child);
         while self.get_tokenkind() == Some(TokenKind::And) {
             self.next_token()?;
-            let right = self.parse_unary()?;
-            left = self.push(Node::And(left, right));
+            let child = self.parse_unary()?;
+            self.scratch.push(child);
         }
-        Ok(left)
+
+        let (first, len) = self.push_children(start);
+        Ok(self.push(Node::And { first, len }))
+    }
+
+    /// Moves the collected children (`scratch[start..]`) into `children`.
+    #[inline(always)]
+    fn push_children(&mut self, start: usize) -> (u32, u32) {
+        let first = self.children.len() as u32;
+        self.children.extend(self.scratch.drain(start..));
+        (first, self.children.len() as u32 - first)
     }
 
     /// unary := "not" unary | "(" expr ")" | predicate
@@ -454,7 +527,7 @@ impl<'a> Parser<'a> {
             Some(TokenKind::LParen) => {
                 self.check_depth()?;
                 self.next_token()?;
-                let node = self.parse_or()?;
+                let node = self.parse_expr()?;
                 self.check_tokenkind(TokenKind::RParen, "')'")?;
                 self.depth -= 1;
                 Ok(node)
@@ -474,13 +547,13 @@ impl<'a> Parser<'a> {
         // split into optional path and operation: name =
         match self.current_token {
             // this Ident is the path
-            Some(tok) if tok.kind == TokenKind::Ident => {
+            Some(tok) if tok.kind() == TokenKind::Ident => {
                 let ident = self.get_tokentext(tok);
                 self.next_token()?;
 
                 match self.current_token {
                     // this Ident is the custom operatoin, for example: 'starts_with'
-                    Some(tok) if tok.kind == TokenKind::Ident => {
+                    Some(tok) if tok.kind() == TokenKind::Ident => {
                         let Some(custom) = self.custom_op(self.get_tokentext(tok)) else {
                             return Err(self.create_parseerror(ErrorKind::UnknownOp));
                         };
@@ -542,12 +615,12 @@ impl<'a> Parser<'a> {
         }
         let num_of_vals = self.values.len() as u32 - val_pos;
 
-        Ok(self.push(Node::Predicate {
+        Ok(self.push(Node::Predicate(Predicate {
             path,
             op,
             val_pos,
             num_of_vals,
-        }))
+        })))
     }
 
     /// value := BOOL | INT | FLOAT | TEXT
@@ -558,9 +631,9 @@ impl<'a> Parser<'a> {
             return Err(self.create_parseerror(ErrorKind::Expected("a value")));
         };
 
-        let value = match tok.kind {
+        let value = match tok.kind() {
             // the lexer accepts only `true` or `false` (in any case), so the first byte is enough
-            TokenKind::Bool => Value::Bool(self.input.as_bytes()[tok.start] | 0x20 == b't'),
+            TokenKind::Bool => Value::Bool(self.input.as_bytes()[tok.start()] | 0x20 == b't'),
             TokenKind::Int => match self.get_tokentext(tok).parse() {
                 Ok(i) => Value::Int(i),
                 // out of range
@@ -598,7 +671,7 @@ impl<'a> Parser<'a> {
     /// The kind of the current token, `None` at the end of the input.
     #[inline(always)]
     fn get_tokenkind(&self) -> Option<TokenKind> {
-        self.current_token.map(|tok| tok.kind)
+        self.current_token.map(|tok| tok.kind())
     }
 
     /// The text of the token.
@@ -606,7 +679,7 @@ impl<'a> Parser<'a> {
     fn get_tokentext(&self, tok: Token) -> &'a str {
         // The token borders are always next to an ASCII byte, so this never panics.
         // The check for the char boundary is much cheaper than a UTF-8 validation.
-        &self.input[tok.start..tok.end]
+        &self.input[tok.start()..tok.end()]
     }
 
     #[inline(always)]
@@ -623,13 +696,39 @@ impl<'a> Parser<'a> {
         let (pos, end) = self
             .current_token
             .map_or((self.input.len(), self.input.len()), |tok| {
-                (tok.start, tok.end)
+                (tok.start(), tok.end())
             });
         ParseError {
             pos,
             end,
             found: self.get_tokenkind(),
             kind,
+            input: Box::default(),
+        }
+    }
+
+    /// The error for an invalid token of the lexer: the marker shows the token.
+    #[cold]
+    #[inline(never)]
+    fn create_lexererror(tok: Token, error: TokenError) -> ParseError {
+        ParseError {
+            pos: tok.start(),
+            end: tok.end(),
+            found: None,
+            kind: ErrorKind::Lexer(error),
+            input: Box::default(),
+        }
+    }
+
+    /// The error for an input, which is longer than [`MAX_INPUT_LEN`]: `end` is the length.
+    #[cold]
+    #[inline(never)]
+    fn create_toolongerror(input: &str) -> ParseError {
+        ParseError {
+            pos: MAX_INPUT_LEN,
+            end: input.len(),
+            found: None,
+            kind: ErrorKind::TooLong,
             input: Box::default(),
         }
     }
@@ -647,52 +746,54 @@ impl<'a> Parser<'a> {
 
 #[cfg(test)]
 mod test {
-    use crate::ng::parser::lexer::{self, LexerErrorKind};
+    use crate::ng::parser::lexer::TokenError;
 
     use super::*;
     use test_case::test_case;
 
     // predicates
-    #[test_case("x = 1"                  => "(= x 1)" ; "x eq 1")]
-    #[test_case("= 1"                    => "(= 1)"   ; "eq 1")]
-    #[test_case(" x!=-1 "                => "(!= x -1)")]
-    #[test_case("x < 1.5"                => "(< x 1.5)")]
-    #[test_case("x <= -0.25"             => "(<= x -0.25)")]
-    #[test_case("x > 1"                  => "(> x 1)")]
-    #[test_case("x >= 1"                 => "(>= x 1)")]
-    #[test_case("ok = TRUE"              => "(= ok true)")]
-    #[test_case("ok = False"             => "(= ok false)")]
-    #[test_case(r#"name = "Paul""#       => "(= name 'Paul')")]
-    #[test_case("name like 'P*'"         => "(like name 'P*')")]
-    #[test_case("name sounds 'Meier'"    => "(sounds name 'Meier')")]
-    #[test_case("name fuzzy 'Maier'"     => "(fuzzy name 'Maier')")]
-    #[test_case(r#"name = "äö€""#        => "(= name 'äö€')")]
-    #[test_case("x between 1 and 5"      => "(between x 1 5)")]
-    #[test_case("between 'a' and 'f'"    => "(between 'a' 'f')")]
-    #[test_case("x in (1)"               => "(in x 1)")]
-    #[test_case("x in (1, 2,3)"          => "(in x 1 2 3)")]
-    #[test_case("in ('a', 'b')"          => "(in 'a' 'b')")]
+    #[test_case("x = 1"                  => "x = 1" ; "x eq 1")]
+    #[test_case("= 1"                    => "= 1"   ; "eq 1")]
+    #[test_case(" x!=-1 "                => "x != -1")]
+    #[test_case("x < 1.5"                => "x < 1.5")]
+    #[test_case("x <= -0.25"             => "x <= -0.25")]
+    #[test_case("x > 1"                  => "x > 1")]
+    #[test_case("x >= 1"                 => "x >= 1")]
+    #[test_case("ok = TRUE"              => "ok = true")]
+    #[test_case("ok = False"             => "ok = false")]
+    #[test_case(r#"name = "Paul""#       => "name = 'Paul'")]
+    #[test_case("name like 'P*'"         => "name like 'P*'")]
+    #[test_case("name sounds 'Meier'"    => "name sounds 'Meier'")]
+    #[test_case("name fuzzy 'Maier'"     => "name fuzzy 'Maier'")]
+    #[test_case(r#"name = "äö€""#        => "name = 'äö€'")]
+    #[test_case("x between 1 and 5"      => "x between 1 5")]
+    #[test_case("between 'a' and 'f'"    => "between 'a' 'f'")]
+    #[test_case("x in (1)"               => "x in 1")]
+    #[test_case("x in (1, 2,3)"          => "x in 1 2 3")]
+    #[test_case("in ('a', 'b')"          => "in 'a' 'b'")]
     // logic and precedence
-    #[test_case("a = 1 and b = 2"            => "(and (= a 1) (= b 2))")]
-    #[test_case("a = 1 or b = 2"             => "(or (= a 1) (= b 2))")]
-    #[test_case("a = 1 or b = 2 and c = 3"   => "(or (= a 1) (and (= b 2) (= c 3)))")]
-    #[test_case("a = 1 and b = 2 or c = 3"   => "(or (and (= a 1) (= b 2)) (= c 3))")]
-    #[test_case("(a = 1 or b = 2) and c = 3" => "(and (or (= a 1) (= b 2)) (= c 3))")]
-    #[test_case("a = 1 and b = 2 and c = 3"  => "(and (and (= a 1) (= b 2)) (= c 3))")]
-    #[test_case("not a = 1"                  => "(not (= a 1))")]
-    #[test_case("not a = 1 and b = 2"        => "(and (not (= a 1)) (= b 2))")]
-    #[test_case("not (a = 1 and b = 2)"      => "(not (and (= a 1) (= b 2)))")]
-    #[test_case("not not a = 1"              => "(not (not (= a 1)))")]
-    #[test_case("((a = 1))"                  => "(= a 1)")]
-    #[test_case("> 1 and < 5"                => "(and (> 1) (< 5))")]
-    #[test_case("not( (= 1 or = 5) and > 1)" => "(not (and (or (= 1) (= 5)) (> 1)))")]
-    #[test_case("x between 1 and 5 and y = 2" => "(and (between x 1 5) (= y 2))")]
-    #[test_case("x in (1, 2) or y in (3)"    => "(or (in x 1 2) (in y 3))")]
+    #[test_case("a = 1 and b = 2"            => "(and a = 1 b = 2)")]
+    #[test_case("a = 1 or b = 2"             => "(or a = 1 b = 2)")]
+    #[test_case("a = 1 or b = 2 and c = 3"   => "(or a = 1 (and b = 2 c = 3))")]
+    #[test_case("a = 1 and b = 2 or c = 3"   => "(or (and a = 1 b = 2) c = 3)")]
+    #[test_case("(a = 1 or b = 2) and c = 3" => "(and (or a = 1 b = 2) c = 3)")]
+    // a chain is one node, parentheses are kept as they are
+    #[test_case("a = 1 and b = 2 and c = 3"  => "(and a = 1 b = 2 c = 3)")]
+    #[test_case("a = 1 or b = 2 or c = 3"    => "(or a = 1 b = 2 c = 3)")]
+    #[test_case("(a = 1 and b = 2) and c = 3" => "(and (and a = 1 b = 2) c = 3)")]
+    #[test_case("a = 1 and (b = 2 and c = 3)" => "(and a = 1 (and b = 2 c = 3))")]
+    #[test_case("a = 1 and b = 2 or c = 3 and d = 4 or e = 5" => "(or (and a = 1 b = 2) (and c = 3 d = 4) e = 5)")]
+    #[test_case("not a = 1"                  => "(not a = 1)")]
+    #[test_case("not a = 1 and b = 2"        => "(and (not a = 1) b = 2)")]
+    #[test_case("not (a = 1 and b = 2)"      => "(not (and a = 1 b = 2))")]
+    #[test_case("not not a = 1"              => "(not (not a = 1))")]
+    #[test_case("((a = 1))"                  => "a = 1")]
+    #[test_case("> 1 and < 5"                => "(and > 1 < 5)")]
+    #[test_case("not( (= 1 or = 5) and > 1)" => "(not (and (or = 1 = 5) > 1))")]
+    #[test_case("x between 1 and 5 and y = 2" => "(and x between 1 5 y = 2)")]
+    #[test_case("x in (1, 2) or y in (3)"    => "(or x in 1 2 y in 3)")]
     fn parse_ok(input: &str) -> String {
-        let ast = parse(input).unwrap();
-        let mut out = String::new();
-        ast.render(ast.root(), &mut out);
-        out
+        parse(input).unwrap().to_string()
     }
 
     #[test_case(""                 => (0,  None,                    Expected("a path, an operator, 'not' or '('")))]
@@ -717,21 +818,20 @@ mod test {
 
     const CUSTOM_OPS: &[&str] = &["starts_with", "len"];
 
-    #[test_case("name starts_with 'P'"          => "(starts_with name 'P')")]
-    #[test_case("starts_with 'P'"               => "(starts_with 'P')")]
-    #[test_case("name STARTS_WITH 'P'"          => "(starts_with name 'P')")]
-    #[test_case("name len 3"                    => "(len name 3)")]
-    #[test_case("len 3 and starts_with 'P'"     => "(and (len 3) (starts_with 'P'))")]
-    #[test_case("not (name len 3 or x = 1)"     => "(not (or (len name 3) (= x 1)))")]
+    #[test_case("name starts_with 'P'"          => "name starts_with 'P'")]
+    #[test_case("starts_with 'P'"               => "starts_with 'P'")]
+    #[test_case("name STARTS_WITH 'P'"          => "name starts_with 'P'")]
+    #[test_case("name len 3"                    => "name len 3")]
+    #[test_case("len 3 and starts_with 'P'"     => "(and len 3 starts_with 'P')")]
+    #[test_case("not (name len 3 or x = 1)"     => "(not (or name len 3 x = 1))")]
     // a builtin operator wins: `len` is here the path
-    #[test_case("len = 3"                       => "(= len 3)")]
-    #[test_case("len > 3"                       => "(> len 3)")]
-    #[test_case("len len 3"                     => "(len len 3)")]
+    #[test_case("len = 3"                       => "len = 3")]
+    #[test_case("len > 3"                       => "len > 3")]
+    #[test_case("len len 3"                     => "len len 3")]
     fn parse_custom_ok(input: &str) -> String {
-        let ast = parse_with_custom_ops(input, CUSTOM_OPS).unwrap();
-        let mut out = String::new();
-        ast.render(ast.root(), &mut out);
-        out
+        parse_with_custom_ops(input, CUSTOM_OPS)
+            .unwrap()
+            .to_string()
     }
 
     use ErrorKind::*;
@@ -750,10 +850,10 @@ mod test {
     #[test]
     fn custom_op_is_the_registered_name() {
         let ast = parse_with_custom_ops("name Starts_With 'P'", CUSTOM_OPS).unwrap();
-        let Node::Predicate {
+        let Node::Predicate(Predicate {
             op: Op::Custom(name),
             ..
-        } = *ast.node(ast.root())
+        }) = *ast.node(ast.root())
         else {
             panic!("expected a custom operator");
         };
@@ -771,35 +871,31 @@ mod test {
         assert_eq!((err.pos, err.end, err.kind), (5, 16, UnknownOp));
     }
 
-    // invalid tokens are reported by the lexer
-    #[test_case("x = 1 #"  => (6, LexerErrorKind::WrongTokenKind{expected: TokenKind::Ident}, Some(b'#')))]
-    #[test_case("#"        => (0, LexerErrorKind::WrongTokenKind{expected: TokenKind::Ident}, Some(b'#')))]
-    #[test_case("x = -"    => (5, LexerErrorKind::WrongTokenKind{expected: TokenKind::Int}, None))]
-    #[test_case("x ! 1"    => (3, LexerErrorKind::WrongTokenKind{expected: TokenKind::Eq}, Some(b' ')))]
-    #[test_case("x = 'abc" => (7, LexerErrorKind::MissingClosingQuote(b'\''), Some(b'c')))]
-    #[test_case("x in (1, 'a)" => (11, LexerErrorKind::MissingClosingQuote(b'\''), Some(b')')))]
-    fn parse_lexer_err(input: &str) -> (usize, LexerErrorKind, Option<u8>) {
+    // invalid tokens are reported by the lexer: the position is the invalid byte
+    #[test_case("x = 1 #"  => (6, 7, TokenError::InvalidChar))]
+    #[test_case("#"        => (0, 1, TokenError::InvalidChar))]
+    #[test_case("x = -"    => (5, 6, TokenError::MinusWithoutDigit))]
+    #[test_case("x ! 1"    => (3, 4, TokenError::BangWithoutEqual))]
+    #[test_case("x = 'abc" => (7, 8, TokenError::MissingClosingQuote(b'\'')))]
+    #[test_case("x = \"abc" => (7, 8, TokenError::MissingClosingQuote(b'"')))]
+    #[test_case("x in (1, 'a)" => (11, 12, TokenError::MissingClosingQuote(b'\'')))]
+    fn parse_lexer_err(input: &str) -> (usize, usize, TokenError) {
         let err = parse(input).unwrap_err();
         assert_eq!(err.found, None);
-        let ErrorKind::Lexer(lexer_err) = err.kind else {
+        let ErrorKind::Lexer(token_err) = err.kind else {
             panic!("expected a lexer error, got: {:?}", err.kind);
         };
-        // the parser reports the same position as the lexer
-        assert_eq!(err.pos, lexer_err.pos);
-        (lexer_err.pos, lexer_err.kind, lexer_err.char)
+        (err.pos, err.end, token_err)
     }
 
     #[test]
-    fn err_from_lexer() {
+    fn err_source() {
         use std::error::Error;
 
-        let mut lexer = lexer::Lexer::new("#");
-        let lexer_err = lexer.next_token().unwrap_err();
-        let err = ParseError::from(lexer_err);
-        assert_eq!((err.pos, err.found), (0, None));
-        assert_eq!(err.kind, ErrorKind::Lexer(lexer_err));
-        // the lexer error is the source of the parse error
-        assert_eq!(err.source().unwrap().to_string(), lexer_err.to_string());
+        // the error of the lexer is the source of the parse error
+        let err = parse("x = 1 #").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Lexer(TokenError::InvalidChar));
+        assert_eq!(err.source().unwrap().to_string(), "invalid character");
         // other errors have no source
         assert!(parse("x = y").unwrap_err().source().is_none());
     }
@@ -851,14 +947,18 @@ mod test {
         assert_eq!(
             err_lines("x = 1 # y"),
             [
-                "invalid char: '#' at position: 6, excepted token: ident",
+                "invalid character at position 6",
                 "  x = 1 # y",
                 "        ^",
             ]
         );
         assert_eq!(
             err_lines("x = 'abc"),
-            ["missing closing quote: '''", "  x = 'abc", "         ^"]
+            [
+                "missing closing quote: ''' at position 7",
+                "  x = 'abc",
+                "         ^"
+            ]
         );
     }
 
@@ -884,7 +984,11 @@ mod test {
         // the position of the lexer is inside of a character
         assert_eq!(
             err_lines("x = 'ä"),
-            ["missing closing quote: '''", "  x = 'ä", "       ^"]
+            [
+                "missing closing quote: ''' at position 6",
+                "  x = 'ä",
+                "       ^"
+            ]
         );
         let lines = err_lines("x = ä");
         assert_eq!(lines[1..], ["  x = ä", "      ^"]);
@@ -896,7 +1000,7 @@ mod test {
         assert_eq!(
             err_lines("x = 1\r\n\tand y ! 2\nor z = 3"),
             [
-                "invalid char: ' ' at position: 15, excepted token: =",
+                "expected '=' after '!' at position 15",
                 "  \tand y ! 2",
                 "  \t       ^",
             ]
@@ -914,8 +1018,13 @@ mod test {
     #[test]
     fn err_without_input() {
         // an error, which was not created by the parser, has no input to show
-        let mut lexer = lexer::Lexer::new("#");
-        let err = ParseError::from(lexer.next_token().unwrap_err());
+        let err = ParseError {
+            pos: 0,
+            end: 1,
+            found: None,
+            kind: ErrorKind::Lexer(TokenError::InvalidChar),
+            input: Box::default(),
+        };
         assert_eq!(err.input(), "");
         assert_eq!(err.to_string().lines().count(), 1);
         // also for an empty input, there is nothing to show
@@ -931,9 +1040,45 @@ mod test {
         let err = parse(&input).unwrap_err();
         assert_eq!((err.pos, err.kind), (128, TooDeep));
 
-        // must not overflow the stack
-        let err = parse(&"not ".repeat(100_000)).unwrap_err();
+        // must not overflow the stack (the longest possible chain of `not`)
+        let err = parse(&"not ".repeat(MAX_INPUT_LEN / 4)).unwrap_err();
         assert_eq!(err.kind, TooDeep);
+    }
+
+    #[test]
+    fn too_long() {
+        // the longest input: filled up with spaces
+        let ok = format!("x = 1{}", " ".repeat(MAX_INPUT_LEN - 5));
+        assert_eq!(ok.len(), MAX_INPUT_LEN);
+        assert_eq!(parse(&ok).unwrap().to_string(), "x = 1");
+
+        // the last token ends at the end of the input
+        let ok = format!("{}x = 1", " ".repeat(MAX_INPUT_LEN - 5));
+        assert_eq!(parse(&ok).unwrap().to_string(), "x = 1");
+
+        // an error at the end of the longest input
+        let err = parse(&format!("{}x !", " ".repeat(MAX_INPUT_LEN - 3))).unwrap_err();
+        assert_eq!(
+            (err.pos, err.end, err.kind),
+            (
+                MAX_INPUT_LEN,
+                MAX_INPUT_LEN + 1,
+                ErrorKind::Lexer(TokenError::BangWithoutEqual)
+            )
+        );
+
+        // one byte more is too long: the input is not copied and not shown
+        let input = format!("x = 1{}", " ".repeat(MAX_INPUT_LEN - 4));
+        let err = parse(&input).unwrap_err();
+        assert_eq!(
+            (err.pos, err.end, err.kind),
+            (MAX_INPUT_LEN, MAX_INPUT_LEN + 1, TooLong)
+        );
+        assert_eq!(err.input(), "");
+        assert_eq!(
+            err.to_string(),
+            "the input is too long: 65535 bytes, the maximum is 65534 bytes"
+        );
     }
 
     #[test]
@@ -942,15 +1087,17 @@ mod test {
         // the children are before their parent, the root is the last node
         assert_eq!(ast.nodes.len(), 3);
         assert_eq!(ast.root(), 2);
+        assert_eq!(*ast.node(2), Node::And { first: 0, len: 2 });
+        assert_eq!(ast.children(0, 2), [0, 1]);
         assert_eq!(ast.values, [Value::Int(1), Value::Int(2), Value::Int(3)]);
-        assert_eq!(
-            *ast.node(1),
-            Node::Predicate {
-                path: Some("b"),
-                op: Op::In,
-                val_pos: 1,
-                num_of_vals: 2
-            }
-        );
+
+        let predicate = Predicate {
+            path: Some("b"),
+            op: Op::In,
+            val_pos: 1,
+            num_of_vals: 2,
+        };
+        assert_eq!(*ast.node(1), Node::Predicate(predicate));
+        assert_eq!(ast.values(&predicate), [Value::Int(2), Value::Int(3)]);
     }
 }
