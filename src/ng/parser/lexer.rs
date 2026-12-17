@@ -62,7 +62,8 @@ pub enum TokenError {
     /// The token is the last byte of the input.
     MissingClosingQuote(u8),
     /// A character, which is not the start of any token.
-    InvalidChar,
+    /// The token spans the whole character, which can be longer than one byte.
+    UnexpectedChar,
 }
 
 impl fmt::Display for TokenError {
@@ -73,7 +74,7 @@ impl fmt::Display for TokenError {
             TokenError::MissingClosingQuote(quote) => {
                 write!(fm, "missing closing quote: '{}'", *quote as char)
             }
-            TokenError::InvalidChar => fm.write_str("invalid character"),
+            TokenError::UnexpectedChar => fm.write_str("unexpected character"),
         }
     }
 }
@@ -233,20 +234,24 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'<' => {
-                if self.peek_is(b'=') {
-                    self.token(TokenKind::Le, 2)
+                let is_eq = self.peek_is(b'=') as usize; //  if '=' 1, else 0
+                let kind = if is_eq == 1 {
+                    TokenKind::Le
                 } else {
-                    self.token(TokenKind::Lt, 1)
-                }
+                    TokenKind::Lt
+                };
+                self.token(kind, 1 + is_eq)
             }
             b'>' => {
-                if self.peek_is(b'=') {
-                    self.token(TokenKind::Ge, 2)
+                let is_eq = self.peek_is(b'=') as usize; // if '=' 1, else 0
+                let kind = if is_eq == 1 {
+                    TokenKind::Ge
                 } else {
-                    self.token(TokenKind::Gt, 1)
-                }
+                    TokenKind::Gt
+                };
+                self.token(kind, 1 + is_eq)
             }
-            _ => self.error_token(self.pos, TokenError::InvalidChar),
+            _ => self.unexpected_char_token(),
         }
     }
 
@@ -382,7 +387,25 @@ impl<'a> Lexer<'a> {
     #[cold]
     #[inline(never)]
     fn error_token(&mut self, pos: usize, error: TokenError) -> Token {
+        // TODO
+        // self.pos += 1;
         Token::new(pos, pos + 1, TokenKind::Error(error))
+    }
+
+    /// The token for a character, which is not the start of any token. It spans the
+    /// whole character, so the text of the token is always valid, e.g. `ä` or `€`.
+    /// The length is only computed here, on the cold error path.
+    #[cold]
+    #[inline(never)]
+    fn unexpected_char_token(&mut self) -> Token {
+        let start = self.pos;
+        // the position is always a char boundary: every token before ends next to an ASCII byte
+        let len = self.input[start..].chars().next().map_or(1, char::len_utf8);
+        Token::new(
+            start,
+            start + len,
+            TokenKind::Error(TokenError::UnexpectedChar),
+        )
     }
 
     /// Checks whether the byte after the current position is a digit.
@@ -397,11 +420,16 @@ impl<'a> Lexer<'a> {
         self.bytes().get(self.pos + 1) == Some(&b)
     }
 
-    /// The text of the token. The token borders are always next to an ASCII byte,
-    /// so this never panics and needs no UTF-8 validation.
+    /// The text of the token. The borders of a valid token are always next to an
+    /// ASCII byte, so this needs no UTF-8 validation.
+    ///
+    /// The error token [`TokenError::UnexpectedChar`] spans the unexpected character. The other
+    /// error tokens mark only a position: it can be inside of a character or behind
+    /// the end of the input. Then the text is empty, this never panics.
     #[inline(always)]
     pub fn token_as_str(&self, token: &Token) -> &'a str {
-        &self.input[token.start()..token.end()]
+        // the same checks as the index operator, but without the panic
+        self.input.get(token.start()..token.end()).unwrap_or("")
     }
 }
 
@@ -547,15 +575,35 @@ mod test {
         (token.kind, token.start(), token.end(), text)
     }
 
+    // an unexpected character is the text of the token, the other error tokens are only
+    // a position: inside of a character or behind the end of the input they have no text
+    #[test_case("!"     => "")]
+    #[test_case("!ä"    => "")]
+    #[test_case("-"     => "")]
+    #[test_case("äö€"   => "ä")]
+    #[test_case(" 🚀"    => "🚀")]
+    #[test_case("\"ä"  => "")]
+    #[test_case("!a"    => "a")]
+    #[test_case("&"     => "&")]
+    #[test_case("'abc"  => "c")]
+    fn token_as_str_error(input: &str) -> &str {
+        let mut lexer = Lexer::new(input);
+        let token = lexer.next_token();
+        assert!(matches!(token.kind, Error(_)));
+        lexer.token_as_str(&token)
+    }
+
     // the position of the token is the invalid byte
     #[test_case("-"        => (TokenError::MinusWithoutDigit, 1, 2))]
     #[test_case("-a"       => (TokenError::MinusWithoutDigit, 1, 2))]
     #[test_case("- 1"      => (TokenError::MinusWithoutDigit, 1, 2))]
     #[test_case("!"        => (TokenError::BangWithoutEqual, 1, 2))]
     #[test_case("!a"       => (TokenError::BangWithoutEqual, 1, 2))]
-    #[test_case("&"        => (TokenError::InvalidChar, 0, 1))]
-    #[test_case("äö€"      => (TokenError::InvalidChar, 0, 1))]
-    #[test_case(".5"       => (TokenError::InvalidChar, 0, 1))]
+    #[test_case("&"        => (TokenError::UnexpectedChar, 0, 1))]
+    #[test_case("äö€"      => (TokenError::UnexpectedChar, 0, 2))]
+    #[test_case("€"        => (TokenError::UnexpectedChar, 0, 3))]
+    #[test_case(" 🚀"      => (TokenError::UnexpectedChar, 1, 5))]
+    #[test_case(".5"       => (TokenError::UnexpectedChar, 0, 1))]
     #[test_case("\"abc"   => (TokenError::MissingClosingQuote(b'"'), 3, 4))]
     #[test_case("\""      => (TokenError::MissingClosingQuote(b'"'), 0, 1))]
     #[test_case("'abc"     => (TokenError::MissingClosingQuote(b'\''), 3, 4))]
@@ -632,7 +680,7 @@ mod test {
     #[test_case(Float => "float")]
     #[test_case(Text => "text")]
     #[test_case(Eof => "end of the input")]
-    #[test_case(Error(TokenError::InvalidChar) => "invalid token")]
+    #[test_case(Error(TokenError::UnexpectedChar) => "invalid token")]
     fn display(kind: TokenKind) -> String {
         kind.to_string()
     }
@@ -641,7 +689,7 @@ mod test {
     #[test_case(TokenError::MinusWithoutDigit => "expected a digit after '-'")]
     #[test_case(TokenError::MissingClosingQuote(b'"') => "missing closing quote: '\"'")]
     #[test_case(TokenError::MissingClosingQuote(b'\'') => "missing closing quote: '''")]
-    #[test_case(TokenError::InvalidChar => "invalid character")]
+    #[test_case(TokenError::UnexpectedChar => "unexpected character")]
     fn display_error(error: TokenError) -> String {
         error.to_string()
     }
@@ -769,5 +817,140 @@ mod test {
                 (Ident, "x"),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use super::{TokenKind::*, *};
+    use proptest::prelude::*;
+
+    /// A valid token: the expected kind, the source and the expected text of the token.
+    type Tok = (TokenKind, String, String);
+
+    fn same(kind: TokenKind, s: String) -> Tok {
+        (kind, s.clone(), s)
+    }
+
+    /// A keyword in random upper and lower case.
+    fn keyword(kind: TokenKind, word: &'static str) -> impl Strategy<Value = Tok> {
+        prop::collection::vec(any::<bool>(), word.len()).prop_map(move |upper| {
+            let s = word
+                .chars()
+                .zip(upper)
+                .map(|(c, u)| if u { c.to_ascii_uppercase() } else { c })
+                .collect();
+            same(kind, s)
+        })
+    }
+
+    const KEYWORDS: [&str; 10] = [
+        "or", "in", "and", "not", "true", "like", "false", "fuzzy", "sounds", "between",
+    ];
+
+    fn token() -> impl Strategy<Value = Tok> {
+        prop_oneof![
+            prop::sample::select(vec![
+                (Eq, "="),
+                (Neq, "!="),
+                (Lt, "<"),
+                (Le, "<="),
+                (Gt, ">"),
+                (Ge, ">="),
+                (LParen, "("),
+                (RParen, ")"),
+                (Comma, ","),
+            ])
+            .prop_map(|(kind, s)| same(kind, s.to_string())),
+            keyword(And, "and"),
+            keyword(Or, "or"),
+            keyword(Not, "not"),
+            keyword(In, "in"),
+            keyword(Like, "like"),
+            keyword(Fuzzy, "fuzzy"),
+            keyword(Sounds, "sounds"),
+            keyword(Between, "between"),
+            keyword(Bool, "true"),
+            keyword(Bool, "false"),
+            "[a-zA-Z][a-zA-Z0-9_]{0,12}"
+                .prop_filter("is a keyword", |s| !KEYWORDS
+                    .contains(&s.to_ascii_lowercase().as_str()))
+                .prop_map(|s| same(Ident, s)),
+            "-?[0-9]{1,10}".prop_map(|s| same(Int, s)),
+            "-?[0-9]{1,6}\\.[0-9]{1,6}".prop_map(|s| same(Float, s)),
+            // the token spans the content without the quotes
+            "[^\"]{0,20}".prop_map(|s| (Text, format!("\"{s}\""), s)),
+            "[^']{0,20}".prop_map(|s| (Text, format!("'{s}'"), s)),
+        ]
+    }
+
+    proptest! {
+        /// Any input: the lexer never panics, terminates and the tokens are in order.
+        #[test]
+        fn never_panics_and_spans_are_sane(input in "\\PC{0,200}") {
+            let mut lexer = Lexer::new(&input);
+            let mut last_end = 0;
+
+            // every valid token consumes at least one byte, so this must terminate
+            for _ in 0..=input.len() {
+                let token = lexer.next_token();
+                match token.kind() {
+                    Eof => {
+                        prop_assert_eq!(token.start(), input.len());
+                        prop_assert_eq!(token.end(), input.len());
+                        // the end of the input is returned again and again
+                        prop_assert_eq!(lexer.next_token(), token);
+                        return Ok(());
+                    }
+                    // an error token doesn't consume the input: stop here
+                    Error(_) => {
+                        prop_assert!(last_end <= token.start());
+                        prop_assert!(token.start() <= input.len());
+                        // must not panic
+                        let text = lexer.token_as_str(&token);
+                        if token.kind() == Error(TokenError::UnexpectedChar) {
+                            // the whole unexpected character
+                            prop_assert_eq!(text.chars().count(), 1);
+                            prop_assert_eq!(token.end(), token.start() + text.len());
+                        } else {
+                            // only a position: one ASCII byte or empty
+                            prop_assert_eq!(token.end(), token.start() + 1);
+                            prop_assert!(text.len() <= 1);
+                        }
+                        return Ok(());
+                    }
+                    _ => {
+                        prop_assert!(last_end <= token.start());
+                        prop_assert!(token.start() <= token.end());
+                        prop_assert!(token.end() <= input.len());
+                        // must not panic: the borders are char boundaries
+                        let _ = lexer.token_as_str(&token);
+                        last_end = token.end();
+                    }
+                }
+            }
+            prop_assert!(false, "the lexer made no progress");
+        }
+
+        /// Valid tokens, separated by whitespaces, are returned as they were generated.
+        #[test]
+        fn roundtrip(
+            toks in prop::collection::vec((token(), "[ \t\r\n]{1,3}"), 0..30),
+            leading in "[ \t\r\n]{0,3}",
+        ) {
+            let mut input = leading;
+            for ((_, src, _), ws) in &toks {
+                input.push_str(src);
+                input.push_str(ws);
+            }
+
+            let mut lexer = Lexer::new(&input);
+            for ((kind, _, text), _) in &toks {
+                let token = lexer.next_token();
+                prop_assert_eq!(token.kind(), *kind);
+                prop_assert_eq!(lexer.token_as_str(&token), text);
+            }
+            prop_assert_eq!(lexer.next_token().kind(), Eof);
+        }
     }
 }

@@ -410,6 +410,42 @@ fn parse_inner<'a>(input: &'a str, custom_ops: &'a [&'static str]) -> Result<Ast
 /// Max nesting of `(` and `not`, protects the stack against inputs like `((((((...`.
 const MAX_DEPTH: u32 = 128;
 
+/// The children of one chain `a and b and c`. The most chains are short, so the
+/// children are collected on the stack and the `scratch` is not allocated at all.
+/// Only a longer chain moves its children, block by block, into the `scratch`.
+struct Chain {
+    buf: [NodeId; Chain::INLINE],
+    len: usize,
+    /// The children of this chain in the `scratch` start here.
+    start: usize,
+}
+
+impl Chain {
+    const INLINE: usize = 8;
+
+    #[inline(always)]
+    fn new(scratch: &[NodeId], first_child: NodeId) -> Self {
+        let mut buf = [0; Self::INLINE];
+        buf[0] = first_child;
+        Self {
+            buf,
+            len: 1,
+            start: scratch.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, scratch: &mut Vec<NodeId>, child: NodeId) {
+        if self.len == Self::INLINE {
+            // a nested chain is finished before, so the own children are at the end
+            scratch.extend_from_slice(&self.buf);
+            self.len = 0;
+        }
+        self.buf[self.len] = child;
+        self.len += 1;
+    }
+}
+
 struct Parser<'a> {
     input: &'a str,
     custom_ops: &'a [&'static str],
@@ -420,7 +456,7 @@ struct Parser<'a> {
     nodes: Vec<Node<'a>>,
     children: Vec<NodeId>,
     values: Vec<Value<'a>>,
-    /// Stack of the children, which are collected for the current `and` / `or`.
+    /// Stack of the children of long chains of `and` / `or`, see [`Chain`].
     /// A nested `and` / `or` is finished first, so the children can not be
     /// collected directly in `children`.
     scratch: Vec<NodeId>,
@@ -474,15 +510,14 @@ impl<'a> Parser<'a> {
         }
 
         // all children of the chain `a or b or c` are collected for one node
-        let start = self.scratch.len();
-        self.scratch.push(first_child);
+        let mut chain = Chain::new(&self.scratch, first_child);
         while self.get_tokenkind() == Some(TokenKind::Or) {
             self.next_token()?;
             let child = self.parse_and()?;
-            self.scratch.push(child);
+            chain.push(&mut self.scratch, child);
         }
 
-        let (first, len) = self.push_children(start);
+        let (first, len) = self.push_children(chain);
         Ok(self.push(Node::Or { first, len }))
     }
 
@@ -493,23 +528,26 @@ impl<'a> Parser<'a> {
             return Ok(first_child);
         }
 
-        let start = self.scratch.len();
-        self.scratch.push(first_child);
+        let mut chain = Chain::new(&self.scratch, first_child);
         while self.get_tokenkind() == Some(TokenKind::And) {
             self.next_token()?;
             let child = self.parse_unary()?;
-            self.scratch.push(child);
+            chain.push(&mut self.scratch, child);
         }
 
-        let (first, len) = self.push_children(start);
+        let (first, len) = self.push_children(chain);
         Ok(self.push(Node::And { first, len }))
     }
 
-    /// Moves the collected children (`scratch[start..]`) into `children`.
+    /// Moves the collected children of the chain into `children`.
     #[inline(always)]
-    fn push_children(&mut self, start: usize) -> (u32, u32) {
+    fn push_children(&mut self, chain: Chain) -> (u32, u32) {
         let first = self.children.len() as u32;
-        self.children.extend(self.scratch.drain(start..));
+        // the older children first: they are only in the scratch, if the chain is long
+        if self.scratch.len() > chain.start {
+            self.children.extend(self.scratch.drain(chain.start..));
+        }
+        self.children.extend_from_slice(&chain.buf[..chain.len]);
         (first, self.children.len() as u32 - first)
     }
 
@@ -872,8 +910,8 @@ mod test {
     }
 
     // invalid tokens are reported by the lexer: the position is the invalid byte
-    #[test_case("x = 1 #"  => (6, 7, TokenError::InvalidChar))]
-    #[test_case("#"        => (0, 1, TokenError::InvalidChar))]
+    #[test_case("x = 1 #"  => (6, 7, TokenError::UnexpectedChar))]
+    #[test_case("#"        => (0, 1, TokenError::UnexpectedChar))]
     #[test_case("x = -"    => (5, 6, TokenError::MinusWithoutDigit))]
     #[test_case("x ! 1"    => (3, 4, TokenError::BangWithoutEqual))]
     #[test_case("x = 'abc" => (7, 8, TokenError::MissingClosingQuote(b'\'')))]
@@ -894,8 +932,8 @@ mod test {
 
         // the error of the lexer is the source of the parse error
         let err = parse("x = 1 #").unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Lexer(TokenError::InvalidChar));
-        assert_eq!(err.source().unwrap().to_string(), "invalid character");
+        assert_eq!(err.kind, ErrorKind::Lexer(TokenError::UnexpectedChar));
+        assert_eq!(err.source().unwrap().to_string(), "unexpected character");
         // other errors have no source
         assert!(parse("x = y").unwrap_err().source().is_none());
     }
@@ -947,7 +985,7 @@ mod test {
         assert_eq!(
             err_lines("x = 1 # y"),
             [
-                "invalid character at position 6",
+                "unexpected character at position 6",
                 "  x = 1 # y",
                 "        ^",
             ]
@@ -1022,7 +1060,7 @@ mod test {
             pos: 0,
             end: 1,
             found: None,
-            kind: ErrorKind::Lexer(TokenError::InvalidChar),
+            kind: ErrorKind::Lexer(TokenError::UnexpectedChar),
             input: Box::default(),
         };
         assert_eq!(err.input(), "");
@@ -1079,6 +1117,45 @@ mod test {
             err.to_string(),
             "the input is too long: 65535 bytes, the maximum is 65534 bytes"
         );
+    }
+
+    /// Chains, which are longer than [`Chain::INLINE`], move their children into the scratch.
+    /// The order of the children must be the same, also for nested long chains.
+    #[test_case(1)]
+    #[test_case(Chain::INLINE - 1)]
+    #[test_case(Chain::INLINE)]
+    #[test_case(Chain::INLINE + 1)]
+    #[test_case(2 * Chain::INLINE)]
+    #[test_case(2 * Chain::INLINE + 1)]
+    #[test_case(5 * Chain::INLINE + 3)]
+    fn long_chains(len: usize) {
+        // (a0_0 = 0 and a0_1 = 1 and ...) or (a1_0 = 0 and ...) or ...
+        let and = |i: usize, sep: &str| {
+            (0..len)
+                .map(|j| format!("a{i}_{j} = {j}"))
+                .collect::<Vec<_>>()
+                .join(sep)
+        };
+        let input = (0..len)
+            .map(|i| format!("({})", and(i, " and ")))
+            .collect::<Vec<_>>()
+            .join(" or ");
+
+        let expected = if len == 1 {
+            and(0, " ")
+        } else {
+            let ors = (0..len)
+                .map(|i| format!("(and {})", and(i, " ")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("(or {ors})")
+        };
+
+        let ast = parse(&input).unwrap();
+        assert_eq!(ast.to_string(), expected);
+        // every child belongs to exactly one node
+        let children = if len == 1 { 0 } else { len * len + len };
+        assert_eq!(ast.children.len(), children);
     }
 
     #[test]
