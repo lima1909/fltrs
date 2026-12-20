@@ -10,7 +10,7 @@ pub enum TokenKind {
     Le = 3,
     Gt = 4,
     Ge = 5,
-    In = 6,
+    OneOf = 6,
     Like = 7,
     Fuzzy = 8,
     Sounds = 9,
@@ -24,6 +24,8 @@ pub enum TokenKind {
     And,
     /// Logical OR
     Or,
+    /// Logical XOR
+    Xor,
     /// NOT
     Not,
 
@@ -32,7 +34,7 @@ pub enum TokenKind {
     LParen,
     /// closing parentheses
     RParen,
-    /// Separator of the values in a list: in (1, 2, 3)
+    /// Separator of the values in a list: oneof (1, 2, 3)
     Comma,
 
     // Value datatypes
@@ -91,7 +93,7 @@ impl fmt::Display for TokenKind {
             TokenKind::Le => "<=",
             TokenKind::Gt => ">",
             TokenKind::Ge => ">=",
-            TokenKind::In => "in",
+            TokenKind::OneOf => "oneof",
             TokenKind::Like => "like",
             TokenKind::Fuzzy => "fuzzy",
             TokenKind::Sounds => "sounds",
@@ -101,6 +103,7 @@ impl fmt::Display for TokenKind {
             // Logical
             TokenKind::And => "and",
             TokenKind::Or => "or",
+            TokenKind::Xor => "xor",
             TokenKind::Not => "not",
 
             // Grouping
@@ -277,12 +280,12 @@ impl<'a> Lexer<'a> {
         let kind = match len {
             2 => match lower_word::<2>(ident) {
                 OR => TokenKind::Or,
-                IN => TokenKind::In,
                 _ => TokenKind::Ident,
             },
             3 => match lower_word::<3>(ident) {
                 AND => TokenKind::And,
                 NOT => TokenKind::Not,
+                XOR => TokenKind::Xor,
                 _ => TokenKind::Ident,
             },
             4 => match lower_word::<4>(ident) {
@@ -293,6 +296,7 @@ impl<'a> Lexer<'a> {
             5 => match lower_word::<5>(ident) {
                 FALSE => TokenKind::Bool,
                 FUZZY => TokenKind::Fuzzy,
+                ONEOF => TokenKind::OneOf,
                 _ => TokenKind::Ident,
             },
             6 => match lower_word::<6>(ident) {
@@ -435,13 +439,14 @@ impl<'a> Lexer<'a> {
 
 // the keywords are computed with the same function as the input
 const OR: u64 = lower_word::<2>(b"or");
-const IN: u64 = lower_word::<2>(b"in");
 const AND: u64 = lower_word::<3>(b"and");
 const NOT: u64 = lower_word::<3>(b"not");
+const XOR: u64 = lower_word::<3>(b"xor");
 const TRUE: u64 = lower_word::<4>(b"true");
 const LIKE: u64 = lower_word::<4>(b"like");
 const FALSE: u64 = lower_word::<5>(b"false");
 const FUZZY: u64 = lower_word::<5>(b"fuzzy");
+const ONEOF: u64 = lower_word::<5>(b"oneof");
 const SOUNDS: u64 = lower_word::<6>(b"sounds");
 const BETWEEN: u64 = lower_word::<7>(b"between");
 
@@ -517,7 +522,11 @@ mod test {
     #[test_case(" oR "            => (Or,    1, 3, "oR"))]
     #[test_case(" AND "           => (And,   1, 4, "AND"))]
     #[test_case("not "            => (Not,   0, 3, "not"))]
-    #[test_case("In"              => (In,    0, 2, "In"))]
+    #[test_case("xor"             => (Xor,   0, 3, "xor"))]
+    #[test_case(" XoR 1"          => (Xor,   1, 4, "XoR"))]
+    #[test_case("xor1"            => (Ident, 0, 4, "xor1"))]
+    #[test_case("xo"              => (Ident, 0, 2, "xo"))]
+    #[test_case("OneOf"              => (OneOf,    0, 5, "OneOf"))]
     #[test_case("like"            => (Like,    0, 4, "like"))]
     #[test_case(" LiKe 1"         => (Like,    1, 5, "LiKe"))]
     #[test_case("fuzzy"           => (Fuzzy,   0, 5, "fuzzy"))]
@@ -663,13 +672,14 @@ mod test {
     #[test_case(Le => "<=")]
     #[test_case(Gt => ">")]
     #[test_case(Ge => ">=")]
-    #[test_case(In => "in")]
+    #[test_case(OneOf => "oneof")]
     #[test_case(Like => "like")]
     #[test_case(Sounds => "sounds")]
     #[test_case(Fuzzy => "fuzzy")]
     #[test_case(Between => "between")]
     #[test_case(And => "and")]
     #[test_case(Or => "or")]
+    #[test_case(Xor => "xor")]
     #[test_case(Not => "not")]
     #[test_case(Ident => "ident")]
     #[test_case(LParen => "(")]
@@ -844,8 +854,8 @@ mod proptests {
         })
     }
 
-    const KEYWORDS: [&str; 10] = [
-        "or", "in", "and", "not", "true", "like", "false", "fuzzy", "sounds", "between",
+    const KEYWORDS: [&str; 11] = [
+        "or", "xor", "oneof", "and", "not", "true", "like", "false", "fuzzy", "sounds", "between",
     ];
 
     fn token() -> impl Strategy<Value = Tok> {
@@ -864,8 +874,9 @@ mod proptests {
             .prop_map(|(kind, s)| same(kind, s.to_string())),
             keyword(And, "and"),
             keyword(Or, "or"),
+            keyword(Xor, "xor"),
             keyword(Not, "not"),
-            keyword(In, "in"),
+            keyword(OneOf, "oneof"),
             keyword(Like, "like"),
             keyword(Fuzzy, "fuzzy"),
             keyword(Sounds, "sounds"),
