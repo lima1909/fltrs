@@ -10,11 +10,6 @@
 //! - duplicates are removed: `A and A` -> `A`
 //! - ranges: `a >= 1 and a <= 5` -> `a between 1 and 5`, `a > 10 and a < 5` -> `false`
 //! - constants are folded: `false and A` -> `false`, `true and A` -> `A`, ...
-//! - `xor`: nested `xor` are flattened, a `not` above it is pushed into one child, where it
-//!   is the cheapest (`not (A xor B)` -> `not A xor B`), the constants are folded
-//!   (`A xor false` -> `A`, `A xor true` -> `not A`) and duplicates cancel each other
-//!   (`A xor A xor B` -> `B`, `A xor not A xor B` -> `not B`).
-//!   All children of a `xor` must be checked, so their order is the order of the query.
 //! - the children are ordered by the number of estimated matches (see [`Estimate`]):
 //!   `and` starts with the smallest set, `or` with the biggest.
 //!   The children of a node are read from the last to the first (see [`Ast::children`]),
@@ -107,7 +102,6 @@ enum Built<'a> {
     False,
     And { first: u32, len: u32 },
     Or { first: u32, len: u32 },
-    Xor { first: u32, len: u32 },
     Not(BuiltId),
     Predicate(Predicate<'a>),
 }
@@ -147,7 +141,6 @@ impl Kind {
 }
 
 /// A node of the input without the `not`s above it, they are folded into `negate`.
-#[derive(Clone, Copy)]
 enum Step<'a> {
     /// `kind` is the kind after De Morgan, `negate` is for the children.
     /// `id` is the node of the input, which has the children.
@@ -156,37 +149,12 @@ enum Step<'a> {
         id: NodeId,
         negate: bool,
     },
-    /// `id` is the node of the input, which has the children.
-    Xor { id: NodeId, negate: bool },
     Predicate {
         predicate: Predicate<'a>,
         negate: bool,
     },
     /// [`Built::True`] or [`Built::False`], the `not`s are already applied.
     Constant(Built<'static>),
-}
-
-impl Step<'_> {
-    /// The same node with one more `not` above it.
-    fn negated(self) -> Self {
-        match self {
-            Step::Junction { kind, id, negate } => Step::Junction {
-                kind: kind.negate_if(true),
-                id,
-                negate: !negate,
-            },
-            Step::Xor { id, negate } => Step::Xor {
-                id,
-                negate: !negate,
-            },
-            Step::Predicate { predicate, negate } => Step::Predicate {
-                predicate,
-                negate: !negate,
-            },
-            Step::Constant(Built::True) => Step::Constant(Built::False),
-            Step::Constant(_) => Step::Constant(Built::True),
-        }
-    }
 }
 
 /// A node, which is already built, with its estimated matches.
@@ -242,7 +210,6 @@ impl<'a, E: Estimate> Optimizer<'a, '_, E> {
                     let kind = Kind::Or.negate_if(negate);
                     return Step::Junction { kind, id, negate };
                 }
-                Node::Xor { .. } => return Step::Xor { id, negate },
                 Node::Predicate(predicate) => return Step::Predicate { predicate, negate },
                 // RULE: NOT(TRUE) -> FALSE, NOT(FALSE) -> TRUE
                 // the parser creates no constants, but the input can be already optimized
@@ -257,7 +224,6 @@ impl<'a, E: Estimate> Optimizer<'a, '_, E> {
     fn emit(&mut self, step: Step<'a>) -> Child {
         match step {
             Step::Junction { kind, id, negate } => self.junction(kind, id, negate),
-            Step::Xor { id, negate } => self.xor(id, negate),
             Step::Predicate { predicate, negate } => self.predicate(predicate, negate),
             Step::Constant(node) => self.constant(node),
         }
@@ -339,184 +305,6 @@ impl<'a, E: Estimate> Optimizer<'a, '_, E> {
         }
 
         self.finish(kind, start)
-    }
-
-    /// Builds a `xor` with all its children, also the children of nested `xor`:
-    /// `(A xor B) xor C` -> `xor(A, B, C)`.
-    ///
-    /// A `xor` matches, if an odd number of its children matches. So every `not` and every
-    /// `true` only flips the result: they are counted in `odd` and at most one `not` is left.
-    fn xor(&mut self, id: NodeId, negate: bool) -> Child {
-        let todo_start = self.todo.len();
-        // RULE: NOT (A xor B) -> NOT A xor B
-        let mut odd = negate;
-
-        // first all children are collected, so the `not` can be pushed into one of them
-        let mut steps = Vec::new();
-        self.push_todo(id, false);
-        while self.todo.len() > todo_start {
-            let (id, _) = self.todo.pop().unwrap();
-            match self.resolve(id, false) {
-                // RULE (flatten): the children of a nested `xor` are my children
-                Step::Xor { id, negate } => {
-                    odd ^= negate;
-                    self.push_todo(id, false);
-                }
-                // RULE: A xor TRUE -> NOT A, A xor FALSE -> A
-                Step::Constant(node) => odd ^= node == Built::True,
-                step => steps.push(step),
-            }
-        }
-
-        // every child is compared with every other child, that is too expensive for huge queries
-        if steps.len() <= MAX_PAIRWISE {
-            odd ^= self.cancel_predicates(&mut steps);
-        }
-
-        // The carrier is the child, which gets the `not`. It is built at the end, because
-        // an other child can be a constant after it is built: `a > 10 and a < 5`.
-        // A predicate is never a constant and the cheapest node for a `not`,
-        // the best is a predicate, which needs no `not` at all.
-        let carrier = steps
-            .iter()
-            .position(|step| match step {
-                Step::Predicate { predicate, negate } => {
-                    *negate
-                        || (inverse(predicate.op).is_some()
-                            && self.estimate.can_invert(predicate.path))
-                }
-                _ => false,
-            })
-            .or_else(|| {
-                steps
-                    .iter()
-                    .position(|step| matches!(step, Step::Predicate { .. }))
-            })
-            .unwrap_or(0);
-
-        let start = self.scratch.len();
-        let mut carrier_pos = start;
-        for (i, step) in steps.iter().enumerate() {
-            if i == carrier {
-                carrier_pos = self.scratch.len();
-                continue;
-            }
-            let child = self.emit(*step);
-            match self.nodes[child.id as usize] {
-                Built::True => odd = !odd,
-                Built::False => {}
-                _ => self.scratch.push(child),
-            }
-        }
-        if let Some(step) = steps.get(carrier) {
-            let step = if std::mem::take(&mut odd) {
-                step.negated()
-            } else {
-                *step
-            };
-            let child = self.emit(step);
-            match self.nodes[child.id as usize] {
-                Built::True => odd = true,
-                Built::False => {}
-                // the order of the query is preserved
-                _ => self.scratch.insert(carrier_pos, child),
-            }
-        }
-
-        // again: predicates can be the same after they are built, `not a < 1 xor a >= 1`
-        if self.scratch.len() - start <= MAX_PAIRWISE {
-            self.cancel_duplicates(start);
-        }
-
-        let child = match self.scratch.len() - start {
-            0 => self.constant(Built::False),
-            1 => self.scratch.pop().unwrap(),
-            len => {
-                // every child must be checked: the order of the query is preserved
-                let matches = self.scratch[start..]
-                    .iter()
-                    .fold(0u64, |sum, c| sum.saturating_add(c.matches));
-
-                let first = self.children.len() as u32;
-                self.children
-                    .extend(self.scratch.drain(start..).map(|c| c.id));
-
-                let len = len as u32;
-                self.push(Built::Xor { first, len }, matches)
-            }
-        };
-
-        // only without a carrier: no children or the carrier is a constant after it is built
-        if odd {
-            self.negate(child)
-        } else {
-            child
-        }
-    }
-
-    /// The same as [`Self::cancel_duplicates`], but before the children are built,
-    /// so the `not` is known. Returns `true`, if the removed children are `TRUE`.
-    ///
-    /// RULE: A xor A -> FALSE, A xor NOT A -> TRUE
-    fn cancel_predicates(&self, steps: &mut Vec<Step<'a>>) -> bool {
-        let mut odd = false;
-        let mut i = 0;
-        'next: while i < steps.len() {
-            if let Step::Predicate {
-                predicate: a,
-                negate: negate_a,
-            } = steps[i]
-            {
-                for j in i + 1..steps.len() {
-                    let Step::Predicate {
-                        predicate: b,
-                        negate: negate_b,
-                    } = steps[j]
-                    else {
-                        continue;
-                    };
-                    if self.same_predicate(&a, &b) {
-                        odd ^= negate_a != negate_b;
-                        steps.remove(j);
-                        steps.remove(i);
-                        // the child at `i` is a new one
-                        continue 'next;
-                    }
-                }
-            }
-            i += 1;
-        }
-        odd
-    }
-
-    /// RULE: A xor A -> FALSE, so both are removed: `A xor A xor B` -> `B`
-    fn cancel_duplicates(&mut self, start: usize) {
-        let mut i = start;
-        'next: while i < self.scratch.len() {
-            for j in i + 1..self.scratch.len() {
-                if self.same(self.scratch[i].id, self.scratch[j].id) {
-                    self.scratch.remove(j);
-                    self.scratch.remove(i);
-                    // the child at `i` is a new one
-                    continue 'next;
-                }
-            }
-            i += 1;
-        }
-    }
-
-    /// A `not` above a node, which is already built.
-    fn negate(&mut self, child: Child) -> Child {
-        match self.nodes[child.id as usize] {
-            Built::True => self.constant(Built::False),
-            Built::False => self.constant(Built::True),
-            Built::Not(inner) => Child {
-                id: inner,
-                matches: u64::MAX - child.matches,
-            },
-            Built::Predicate(predicate) => self.predicate(predicate, true),
-            _ => self.push(Built::Not(child.id), u64::MAX - child.matches),
-        }
     }
 
     /// Moves the collected children (`scratch[start..]`) into the result.
@@ -717,13 +505,6 @@ impl<'a, E: Estimate> Optimizer<'a, '_, E> {
                     size,
                 }
             }
-            Built::Xor { first, len } => {
-                let size = self.write_children(first, len, out);
-                Node::Xor {
-                    len: len as u16,
-                    size,
-                }
-            }
         };
         out.push(node);
     }
@@ -850,91 +631,6 @@ mod tests {
     #[test_case("not (a != 1 or not (b = 2 and c = 3))", "(and a = 1 b = 2 c = 3)"; "after de morgan")]
     fn flatten(input: &str, expected: &str) {
         assert_eq!(expected, plan(input));
-    }
-
-    #[test_case("a = 1 xor b = 2", "(xor a = 1 b = 2)"; "nothing to do")]
-    #[test_case("c = 3 xor b oneof (1, 2) xor a != 1", "(xor c = 3 b oneof 1 2 a != 1)"; "order of the query")]
-    #[test_case("(a = 1 xor b = 2) xor (c = 3 xor d = 4)", "(xor a = 1 b = 2 c = 3 d = 4)"; "flatten")]
-    #[test_case("a = 1 xor (b = 2 or c = 3) xor d = 4 and e = 5", "(xor a = 1 (or b = 2 c = 3) (and d = 4 e = 5))"; "other nodes are children")]
-    #[test_case("not (a = 1 xor b = 2)", "(xor a != 1 b = 2)"; "not")]
-    #[test_case("not (a like 'x' xor b = 2)", "(xor a like 'x' b != 2)"; "not into the predicate with inverse")]
-    #[test_case("not (a like 'x' xor b like 'y')", "(xor (not a like 'x') b like 'y')"; "not without inverse")]
-    #[test_case("not (a like 'x' xor not b like 'y')", "(xor a like 'x' b like 'y')"; "not into the predicate with not")]
-    #[test_case("a = 1 xor not a = 1", "true"; "duplicate with not")]
-    #[test_case("a like 'x' xor b = 2 xor not a like 'x'", "b != 2"; "duplicate with not and an other")]
-    #[test_case("not a < 1 xor a >= 1 xor b = 2", "b = 2"; "duplicates after inverting")]
-    #[test_case("not not (a = 1 xor b = 2)", "(xor a = 1 b = 2)"; "double negative")]
-    #[test_case("not ((a = 1 or b = 2) xor c = 3)", "(xor (or a = 1 b = 2) c != 3)"; "not into the first predicate")]
-    #[test_case("not ((a = 1 or b = 2) xor (c = 3 and d = 4))", "(xor (and a != 1 b != 2) (and c = 3 d = 4))"; "not into the first child")]
-    #[test_case("not a = 1 xor not b = 2", "(xor a != 1 b != 2)"; "not of the children")]
-    #[test_case("a = 1 xor not (b = 2 xor c = 3)", "(xor a != 1 b = 2 c = 3)"; "not of a nested xor")]
-    #[test_case("a = 1 xor not (b = 2 xor not (c = 3 xor d = 4))", "(xor a = 1 b = 2 c = 3 d = 4)"; "two nots of nested xor")]
-    #[test_case("a = 1 xor a = 1", "false"; "duplicates")]
-    #[test_case("a = 1 xor b = 2 xor a = 1", "b = 2"; "duplicates with an other")]
-    #[test_case("a = 1 xor a = 1 xor a = 1", "a = 1"; "three duplicates")]
-    #[test_case("a = 1 xor b = 2 xor a = 1 xor b = 2 xor c = 3 xor d = 4", "(xor c = 3 d = 4)"; "two pairs")]
-    #[test_case("not (a = 1 xor a = 1)", "true"; "not duplicates")]
-    #[test_case("a = 1 xor (b > 10 and b < 5)", "a = 1"; "false child")]
-    #[test_case("(b > 10 and b < 5) xor (c > 10 and c < 5)", "false"; "only false children")]
-    #[test_case("a = 1 and (b = 2 xor b = 2)", "false"; "false in and")]
-    #[test_case("a = 1 or (b = 2 xor b = 2)", "a = 1"; "false in or")]
-    #[test_case("not (a = 1 and (b = 2 xor c = 3))", "(or a != 1 (xor b != 2 c = 3))"; "after de morgan")]
-    fn xor(input: &str, expected: &str) {
-        assert_eq!(expected, plan(input));
-    }
-
-    #[test_case(&[Node::True], "(xor a != 1 b = 2)"; "true")]
-    #[test_case(&[Node::False], "(xor a = 1 b = 2)"; "false")]
-    #[test_case(&[Node::True, Node::True], "(xor a = 1 b = 2)"; "two true")]
-    #[test_case(&[Node::True, Node::Not], "(xor a = 1 b = 2)"; "not true")]
-    fn xor_with_constant(constant: &[Node<'static>], expected: &str) {
-        // the parser creates no constants, so the tree is built by hand: a = 1 xor <constant> xor b = 2
-        let predicate = |path, value| {
-            Node::Predicate(Predicate {
-                path: Some(path),
-                op: Op::Eq,
-                values: Values::One(Value::Int(value)),
-            })
-        };
-        let mut nodes = vec![predicate("a", 1)];
-        nodes.extend_from_slice(constant);
-        nodes.push(predicate("b", 2));
-        let (len, size) = (
-            2 + constant.iter().filter(|n| **n != Node::Not).count() as u16,
-            nodes.len() as u16,
-        );
-        nodes.push(Node::Xor { len, size });
-
-        let ast = Ast {
-            nodes,
-            values: vec![],
-        };
-        assert_eq!(expected, optimize(ast).to_string());
-    }
-
-    #[test]
-    fn xor_only_constants() {
-        let xor = |nodes: &[Node<'static>]| {
-            let mut nodes = nodes.to_vec();
-            let len = nodes.len() as u16;
-            nodes.push(Node::Xor { len, size: len });
-            optimize(Ast {
-                nodes,
-                values: vec![],
-            })
-            .to_string()
-        };
-        assert_eq!("false", xor(&[Node::False, Node::False]));
-        assert_eq!("true", xor(&[Node::True, Node::False]));
-        assert_eq!("false", xor(&[Node::True, Node::True]));
-        assert_eq!("true", xor(&[Node::True, Node::True, Node::True]));
-    }
-
-    #[test_case("not (tags < 5 xor a < 5)", "(xor tags < 5 a >= 5)"; "not into the predicate with inverse")]
-    #[test_case("not (tags < 5 xor tags > 7)", "(xor (not tags < 5) tags > 7)"; "not stays")]
-    fn xor_can_not_invert(input: &str, expected: &str) {
-        let ast = parse(input).unwrap();
-        assert_eq!(expected, optimize_with_estimate(ast, &Tags).to_string());
     }
 
     #[test_case("a = 1 and a = 1", "a = 1"; "and")]
@@ -1087,7 +783,7 @@ mod tests {
 
 #[cfg(test)]
 mod proptests {
-    use super::super::query::{all, and, eq, ne, not, or, xor, Expr};
+    use super::super::query::{all, and, eq, ne, not, or, Expr};
     use super::*;
     use proptest::prelude::*;
 
@@ -1103,7 +799,6 @@ mod proptests {
             Node::False => false,
             Node::And { .. } => children.all(|child| eval(ast, child, vars)),
             Node::Or { .. } => children.any(|child| eval(ast, child, vars)),
-            Node::Xor { .. } => children.fold(false, |odd, child| odd ^ eval(ast, child, vars)),
             Node::Not => !eval(ast, ast.child_for_not(id), vars),
             Node::Predicate(predicate) => {
                 let var = VARS
@@ -1136,7 +831,6 @@ mod proptests {
             prop_oneof![
                 1 => prop::collection::vec(inner.clone(), 0..5).prop_map(and),
                 1 => prop::collection::vec(inner.clone(), 0..5).prop_map(or),
-                3 => prop::collection::vec(inner.clone(), 0..5).prop_map(xor),
                 2 => inner.prop_map(not),
             ]
         })

@@ -128,15 +128,6 @@ pub enum Node<'a> {
         /// Number of the nodes of all children: they are directly before this node.
         size: u16,
     },
-    /// Two or more children, see [`Ast::children`]. It matches, if an **odd** number of the
-    /// children matches: `a xor b xor c` is the same as `(a xor b) xor c`.
-    /// With two children exactly one of them must match.
-    Xor {
-        /// Number of the children.
-        len: u16,
-        /// Number of the nodes of all children: they are directly before this node.
-        size: u16,
-    },
     /// The child is the node directly before, see [`Ast::child_for_not`].
     Not,
     Predicate(Predicate<'a>),
@@ -169,7 +160,7 @@ impl<'a> Ast<'a> {
         id - 1
     }
 
-    /// The children of a [`Node::And`], [`Node::Or`] or [`Node::Xor`], **from the last to the first**:
+    /// The children of a [`Node::And`] or a [`Node::Or`], **from the last to the first**:
     /// `a and b and c` returns `c`, `b`, `a`. For every other node there are no children.
     ///
     /// The children are not stored: the last child is the node before its parent and
@@ -194,7 +185,6 @@ impl<'a> Ast<'a> {
             Node::False => fm.write_str("false"),
             Node::And { .. } => self.fmt_children("and", id, fm),
             Node::Or { .. } => self.fmt_children("or", id, fm),
-            Node::Xor { .. } => self.fmt_children("xor", id, fm),
             Node::Not => {
                 fm.write_str("(not ")?;
                 self.fmt_node(self.child_for_not(id), fm)?;
@@ -248,7 +238,7 @@ impl<'s, 'a> Children<'s, 'a> {
     #[inline]
     pub(crate) fn new(nodes: &'s [Node<'a>], id: NodeId) -> Self {
         let len = match nodes[id as usize] {
-            Node::And { len, .. } | Node::Or { len, .. } | Node::Xor { len, .. } => len,
+            Node::And { len, .. } | Node::Or { len, .. } => len,
             _ => 0,
         };
         Self {
@@ -276,7 +266,7 @@ impl Iterator for Children<'_, '_> {
             root -= 1;
         }
         let size = match self.nodes[root as usize] {
-            Node::And { size, .. } | Node::Or { size, .. } | Node::Xor { size, .. } => size,
+            Node::And { size, .. } | Node::Or { size, .. } => size,
             _ => 0,
         };
         self.next = root.wrapping_sub(size + 1);

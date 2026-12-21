@@ -28,8 +28,8 @@
 //! # Allocations
 //!
 //! A predicate is not a tree: it has no list of nodes and it needs no allocation
-//! (only `oneof` has a list, for its values). Only `and`, `or`, `xor` and `not` create a list,
-//! `and` / `or` / `xor` one for all their children. The nodes of an [`Ast`] are in postorder, so
+//! (only `oneof` has a list, for its values). Only `and`, `or` and `not` create a list,
+//! `and` / `or` one for all their children. The nodes of an [`Ast`] are in postorder, so
 //! a list is already a part of the result and nothing is translated at the end.
 //!
 //! # Panics
@@ -40,7 +40,7 @@
 //! responsible for the limit, if the query is built from data, which is not trusted
 //! (for example a list of ids for [`oneof`]).
 //!
-//! The nesting of `and`, `or`, `xor` and `not` is not limited. The tree is read with recursion
+//! The nesting of `and`, `or` and `not` is not limited. The tree is read with recursion
 //! (for example by the optimizer), so a query, which is nested very deep (some thousand
 //! levels), overflows the stack. That is not a panic, it aborts the process.
 use super::ast::{Ast, Node, Op, Predicate, Value, Values};
@@ -50,7 +50,7 @@ use std::ops::Not;
 /// together, more are a panic of [`Expr::into_ast`].
 pub const MAX_VALUES: usize = u16::MAX as usize;
 
-/// A part of a query: a predicate or parts, which are combined with [`and`], [`or`], [`xor`]
+/// A part of a query: a predicate or parts, which are combined with [`and`], [`or`]
 /// and [`not()`]. [`Expr::into_ast`] creates the [`Ast`].
 #[derive(Debug, PartialEq, Clone)]
 pub struct Expr<'a>(Repr<'a>);
@@ -63,7 +63,7 @@ enum Repr<'a> {
     Between(Option<&'a str>, [Value<'a>; 2]),
     /// `oneof`: only the list of the values.
     OneOf(Option<&'a str>, Vec<Value<'a>>),
-    /// `and`, `or`, `xor` or `not`: the nodes in postorder, like the nodes of the [`Ast`].
+    /// `and`, `or` or `not`: the nodes in postorder, like the nodes of the [`Ast`].
     /// The counters of the nodes are only valid, if the limits are kept,
     /// that is checked by [`Expr::into_ast`].
     Tree(Ast<'a>),
@@ -173,10 +173,10 @@ impl<'a> Expr<'a> {
     fn junction(kind: Kind, children: impl IntoIterator<Item = Expr<'a>>) -> Self {
         let mut children = children.into_iter();
         let Some(first) = children.next() else {
-            // nothing to check: `and` matches every item, `or` and `xor` match no item
+            // nothing to check: `and` matches every item, `or` matches no item
             return Expr(Repr::Leaf(match kind {
                 Kind::And => Node::True,
-                Kind::Or | Kind::Xor => Node::False,
+                Kind::Or => Node::False,
             }));
         };
         // one child needs no node
@@ -203,7 +203,6 @@ impl<'a> Expr<'a> {
         ast.nodes.push(match kind {
             Kind::And => Node::And { len, size },
             Kind::Or => Node::Or { len, size },
-            Kind::Xor => Node::Xor { len, size },
         });
         Expr(Repr::Tree(ast))
     }
@@ -234,7 +233,6 @@ impl<'a> From<Expr<'a>> for Ast<'a> {
 enum Kind {
     And,
     Or,
-    Xor,
 }
 
 /// All children must match. The children can be any number of [`Expr`]:
@@ -251,15 +249,6 @@ pub fn and<'a>(children: impl IntoIterator<Item = Expr<'a>>) -> Expr<'a> {
 /// A child, which is an `or` itself, stays its own node, like with parentheses in a query string.
 pub fn or<'a>(children: impl IntoIterator<Item = Expr<'a>>) -> Expr<'a> {
     Expr::junction(Kind::Or, children)
-}
-
-/// An odd number of the children must match, with two children exactly one of them:
-/// `xor([a, b, c])` is the same as `(a xor b) xor c`. The children can be any number of
-/// [`Expr`]: no child matches no item and one child is the child itself.
-///
-/// A child, which is a `xor` itself, stays its own node, like with parentheses in a query string.
-pub fn xor<'a>(children: impl IntoIterator<Item = Expr<'a>>) -> Expr<'a> {
-    Expr::junction(Kind::Xor, children)
 }
 
 /// The child must not match: `not(eq("a", 1))` is `not a = 1`. The same as `!eq("a", 1)`.
@@ -458,19 +447,6 @@ mod test {
     fn logic() {
         check(and([eq("a", 1), eq("b", 2)]), "a = 1 and b = 2");
         check(or([eq("a", 1), eq("b", 2)]), "a = 1 or b = 2");
-        check(xor([eq("a", 1), eq("b", 2)]), "a = 1 xor b = 2");
-        check(
-            xor([eq("a", 1), eq("b", 2), eq("c", 3)]),
-            "a = 1 xor b = 2 xor c = 3",
-        );
-        check(
-            or([eq("a", 1), xor([eq("b", 2), and([eq("c", 3), eq("d", 4)])])]),
-            "a = 1 or b = 2 xor c = 3 and d = 4",
-        );
-        check(
-            xor([xor([eq("a", 1), eq("b", 2)]), not(eq("c", 3))]),
-            "(a = 1 xor b = 2) xor not c = 3",
-        );
         check(
             and([eq("a", 1), eq("b", 2), eq("c", 3)]),
             "a = 1 and b = 2 and c = 3",
@@ -521,7 +497,6 @@ mod test {
     fn one_child_is_the_child() {
         check(and([eq("a", 1)]), "a = 1");
         check(or([between("a", 1, 5)]), "a between 1 and 5");
-        check(xor([oneof("a", [1, 5])]), "a oneof (1, 5)");
         check(and([or([eq("a", 1), eq("b", 2)])]), "a = 1 or b = 2");
         check(and(Some(eq("a", 1))), "a = 1");
     }
@@ -532,7 +507,6 @@ mod test {
         assert_eq!(all().into_ast().to_string(), "true");
         assert_eq!(and([]).into_ast().to_string(), "true");
         assert_eq!(or([]).into_ast().to_string(), "false");
-        assert_eq!(xor([]).into_ast().to_string(), "false");
         assert_eq!(oneof("a", [0i64; 0]).into_ast().to_string(), "false");
 
         let plan = |expr: Expr<'_>| optimize(expr.into_ast()).to_string();
@@ -541,27 +515,6 @@ mod test {
         assert_eq!(plan(not(all())), "false");
         assert_eq!(plan(and([eq("a", 1), oneof("b", [0i64; 0])])), "false");
         assert_eq!(plan(or([eq("a", 1), or([])])), "a = 1");
-        assert_eq!(plan(xor([eq("a", 1), xor([])])), "a = 1");
-        assert_eq!(plan(xor([eq("a", 1), all()])), "a != 1");
-        assert_eq!(plan(xor([all(), all(), eq("a", 1)])), "a = 1");
-        assert_eq!(plan(xor([all(), all(), all()])), "true");
-        // a child, which is a constant after it is built
-        assert_eq!(plan(xor([eq("a", 1), or([all(), eq("b", 2)])])), "a != 1");
-        assert_eq!(
-            plan(xor([
-                and([eq("a", 1), eq("b", 2)]),
-                or([all(), eq("c", 3)])
-            ])),
-            "(or a != 1 b != 2)"
-        );
-        // without a carrier for the `not`: the first child is the constant
-        assert_eq!(
-            plan(xor([
-                or([all(), eq("c", 3)]),
-                and([eq("a", 1), eq("b", 2)]),
-            ])),
-            "(not (and a = 1 b = 2))"
-        );
     }
 
     /// `!` is the same as the function.
@@ -764,7 +717,6 @@ mod proptests {
         Not(Box<Tree>),
         And(Vec<Tree>),
         Or(Vec<Tree>),
-        Xor(Vec<Tree>),
     }
 
     impl Tree {
@@ -778,7 +730,6 @@ mod proptests {
                 Tree::Not(child) => not(child.expr()),
                 Tree::And(children) => and(children.iter().map(Tree::expr)),
                 Tree::Or(children) => or(children.iter().map(Tree::expr)),
-                Tree::Xor(children) => xor(children.iter().map(Tree::expr)),
             }
         }
 
@@ -801,14 +752,13 @@ mod proptests {
                 Tree::Not(child) => format!("not {}", child.child_query()),
                 Tree::And(children) => chain(children, " and "),
                 Tree::Or(children) => chain(children, " or "),
-                Tree::Xor(children) => chain(children, " xor "),
             }
         }
 
         /// A child with children needs parentheses.
         fn child_query(&self) -> String {
             match self {
-                Tree::And(_) | Tree::Or(_) | Tree::Xor(_) => format!("({})", self.query()),
+                Tree::And(_) | Tree::Or(_) => format!("({})", self.query()),
                 _ => self.query(),
             }
         }
@@ -853,7 +803,6 @@ mod proptests {
             prop_oneof![
                 prop::collection::vec(inner.clone(), 2..6).prop_map(Tree::And),
                 prop::collection::vec(inner.clone(), 2..6).prop_map(Tree::Or),
-                prop::collection::vec(inner.clone(), 2..6).prop_map(Tree::Xor),
                 inner.prop_map(|child| Tree::Not(Box::new(child))),
             ]
         })

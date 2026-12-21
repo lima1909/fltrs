@@ -1,13 +1,12 @@
 //! Single-pass parser for the filter query, without a separate lexer.
 //!
 //! The result is the same [`Ast`] as the result of the parser with the lexer, so both
-//! can be used with the optimizer. Only the [`ParseError`] is its own.
+//! can be used with the optimizer, and the same [`ParseError`].
 //!
 //! Grammar (lowest precedence first):
 //!
 //! ```text
-//! expr      := xor ( "or" xor )*
-//! xor       := and ( "xor" and )*
+//! expr      := and ( "or" and )*
 //! and       := unary ( "and" unary )*
 //! unary     := "not" unary | "(" expr ")" | predicate
 //! predicate := IDENT? op value
@@ -20,160 +19,41 @@
 //!
 use super::ast::Values;
 pub use super::ast::{Ast, Children, Node, NodeId, Op, Predicate, Value};
-use std::fmt;
+use super::lexer::{TokenError, TokenKind};
+pub use super::{ErrorKind, ParseError, Result};
 
 /// The longest input in bytes, a longer input is a panic of [`parse`].
 pub const MAX_INPUT_LEN: usize = u16::MAX as usize - 1;
 
-//TODO: can we use the same error for parser and parser_spp?
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum ErrorKind {
-    /// A description of what was expected instead.
-    Expected(&'static str),
-    /// An identifier at the position of an operator, which is not registered as custom operator.
-    UnknownOp,
-    InvalidNumber,
-    /// A `!` without a `=`: only `!=` is valid. The position is the byte behind the `!`.
-    BangWithoutEqual,
-    /// A `-` without a digit. The position is the byte behind the `-`.
-    MinusWithoutDigit,
-    /// A text without the closing quote, with the opening quote: `"` or `'`.
-    /// The position is the last byte of the input.
-    MissingClosingQuote(u8),
-    /// A character, which is not the start of any token.
-    UnexpectedChar,
-}
+/// The error at the token, which starts at `pos`. An invalid token is always the
+/// error itself, no matter what the parser expected at this position.
+#[cold]
+#[inline(never)]
+fn parse_error(input: &str, pos: usize, kind: ErrorKind) -> ParseError {
+    let (pos, end, found) = describe(input, pos);
+    let (kind, found) = match found {
+        Found::Token(token) => (kind, Some(token)),
+        Found::End => (kind, None),
+        Found::Invalid(error) => (ErrorKind::Token(error), None),
+    };
 
-#[derive(Debug, PartialEq, Eq, Clone)]
-pub struct ParseError {
-    /// Byte position in the input, where the error starts.
-    pub pos: usize,
-    /// Byte position in the input, where the error ends (exclusive).
-    pub end: usize,
-    /// What is at the position, like `ident`, `int` or `)`.
-    /// `None` at the end of the input or if it is not a valid token.
-    pub found: Option<&'static str>,
-    pub kind: ErrorKind,
-    /// A copy of the input, to show the position of the error. It is only created in the
-    /// case of an error.
-    input: Box<str>,
-}
-
-impl ParseError {
-    /// The input of the parser, which leads to this error.
-    pub fn input(&self) -> &str {
-        &self.input
-    }
-
-    /// The error at the token, which starts at `pos`. An invalid token is always the
-    /// error itself, no matter what the parser expected at this position.
-    #[cold]
-    #[inline(never)]
-    fn new(input: &str, pos: usize, kind: ErrorKind) -> Self {
-        let (pos, end, found) = describe(input, pos);
-        let (kind, found) = match found {
-            Found::Token(name) => (kind, Some(name)),
-            Found::End => (kind, None),
-            Found::Invalid(kind) => (kind, None),
-        };
-
-        Self {
-            pos,
-            end,
-            found,
-            kind,
-            input: input.into(),
-        }
-    }
-
-    /// Writes the line of the input with the error and marks the position:
-    ///
-    /// ```text
-    ///   x = 1 and y ! 2
-    ///                ^
-    /// ```
-    fn fmt_marker(&self, fm: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use fmt::Write;
-
-        let input = &*self.input;
-
-        // the positions must be inside of the input and never inside of a character
-        let mut start = self.pos.min(input.len());
-        while !input.is_char_boundary(start) {
-            start -= 1;
-        }
-        let mut end = self.end.clamp(start, input.len());
-        while !input.is_char_boundary(end) {
-            end += 1;
-        }
-
-        // only the line with the error
-        let line_start = input[..start].rfind('\n').map_or(0, |i| i + 1);
-        let line_end = input[start..].find('\n').map_or(input.len(), |i| start + i);
-        let line = &input[line_start..line_end];
-        let line = line.strip_suffix('\r').unwrap_or(line);
-
-        write!(fm, "\n  {line}\n  ")?;
-        // a tab stays a tab, so the marker is at the right position
-        for c in input[line_start..start].chars() {
-            fm.write_char(if c == '\t' { '\t' } else { ' ' })?;
-        }
-        // one marker per character, at least one (e.g. at the end of the input)
-        let len = input[start..end.min(line_end)].chars().count().max(1);
-        for _ in 0..len {
-            fm.write_char('^')?;
-        }
-        Ok(())
+    ParseError {
+        pos,
+        end,
+        found,
+        kind,
+        input: input.into(),
     }
 }
-
-impl fmt::Display for ParseError {
-    fn fmt(&self, fm: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            pos, found, kind, ..
-        } = self;
-        match kind {
-            ErrorKind::Expected(what) => match found {
-                Some(found) => write!(fm, "expected {what}, found '{found}' at position {pos}"),
-                None => write!(
-                    fm,
-                    "expected {what}, found the end of the input at position {pos}"
-                ),
-            },
-            ErrorKind::UnknownOp => write!(fm, "unknown operator at position {pos}"),
-            ErrorKind::InvalidNumber => write!(fm, "invalid number at position {pos}"),
-            ErrorKind::BangWithoutEqual => write!(fm, "expected '=' after '!' at position {pos}"),
-            ErrorKind::MinusWithoutDigit => {
-                write!(fm, "expected a digit after '-' at position {pos}")
-            }
-            ErrorKind::MissingClosingQuote(quote) => write!(
-                fm,
-                "missing closing quote: '{}' at position {pos}",
-                *quote as char
-            ),
-            ErrorKind::UnexpectedChar => write!(fm, "unexpected character at position {pos}"),
-        }?;
-
-        if self.input.is_empty() {
-            return Ok(());
-        }
-
-        self.fmt_marker(fm)
-    }
-}
-
-impl std::error::Error for ParseError {}
-
-pub type Result<T> = std::result::Result<T, ParseError>;
 
 /// What is in the input at the position of an error.
 enum Found {
-    /// A valid token, with its name for the error message.
-    Token(&'static str),
+    /// A valid token.
+    Token(TokenKind),
     /// The end of the input.
     End,
     /// Not a valid token.
-    Invalid(ErrorKind),
+    Invalid(TokenError),
 }
 
 /// Describes the token, which starts at `pos`, for an error: where it starts,
@@ -190,54 +70,60 @@ fn describe(input: &str, pos: usize) -> (usize, usize, Found) {
         return (pos, pos, Found::End);
     };
     let next = bytes.get(pos + 1).copied();
-    let token = |len: usize, name: &'static str| (pos, pos + len, Found::Token(name));
+    let token = |len: usize, kind: TokenKind| (pos, pos + len, Found::Token(kind));
     // an invalid token spans one byte
-    let invalid = |pos: usize, kind: ErrorKind| (pos, pos + 1, Found::Invalid(kind));
+    let invalid = |pos: usize, error: TokenError| (pos, pos + 1, Found::Invalid(error));
 
     match first {
         b'a'..=b'z' | b'A'..=b'Z' => {
             let (len, word) = read_word(&bytes[pos..]);
-            let name = match word {
-                Word::Ident => "ident",
-                Word::Not => "not",
-                Word::And => "and",
-                Word::Or => "or",
-                Word::Xor => "xor",
-                Word::Bool => "bool",
-                Word::Op(Op::OneOf) => "oneof",
-                Word::Op(Op::Like) => "like",
-                Word::Op(Op::Fuzzy) => "fuzzy",
-                Word::Op(Op::Sounds) => "sounds",
-                Word::Op(_) => "between",
+            let kind = match word {
+                Word::Ident => TokenKind::Ident,
+                Word::Not => TokenKind::Not,
+                Word::And => TokenKind::And,
+                Word::Or => TokenKind::Or,
+                Word::Bool => TokenKind::Bool,
+                Word::Op(Op::OneOf) => TokenKind::OneOf,
+                Word::Op(Op::Like) => TokenKind::Like,
+                Word::Op(Op::Fuzzy) => TokenKind::Fuzzy,
+                Word::Op(Op::Sounds) => TokenKind::Sounds,
+                Word::Op(_) => TokenKind::Between,
             };
-            token(len, name)
+            token(len, kind)
         }
         // the text is the content without the quotes
         b'"' | b'\'' => match bytes[pos + 1..].iter().position(|&b| b == first) {
-            Some(len) => (pos + 1, pos + 1 + len, Found::Token("text")),
-            None => invalid(bytes.len() - 1, ErrorKind::MissingClosingQuote(first)),
+            Some(len) => (pos + 1, pos + 1 + len, Found::Token(TokenKind::Text)),
+            None => invalid(bytes.len() - 1, TokenError::MissingClosingQuote(first)),
         },
         b'-' if !matches!(next, Some(b'0'..=b'9')) => {
-            invalid(pos + 1, ErrorKind::MinusWithoutDigit)
+            invalid(pos + 1, TokenError::MinusWithoutDigit)
         }
         b'0'..=b'9' | b'-' => {
             let (len, is_float) = read_number(&bytes[pos..]);
-            token(len, if is_float { "float" } else { "int" })
+            token(
+                len,
+                if is_float {
+                    TokenKind::Float
+                } else {
+                    TokenKind::Int
+                },
+            )
         }
-        b'=' => token(1, "="),
-        b'(' => token(1, "("),
-        b')' => token(1, ")"),
-        b',' => token(1, ","),
-        b'!' if next == Some(b'=') => token(2, "!="),
-        b'!' => invalid(pos + 1, ErrorKind::BangWithoutEqual),
-        b'<' if next == Some(b'=') => token(2, "<="),
-        b'<' => token(1, "<"),
-        b'>' if next == Some(b'=') => token(2, ">="),
-        b'>' => token(1, ">"),
+        b'=' => token(1, TokenKind::Eq),
+        b'(' => token(1, TokenKind::LParen),
+        b')' => token(1, TokenKind::RParen),
+        b',' => token(1, TokenKind::Comma),
+        b'!' if next == Some(b'=') => token(2, TokenKind::Neq),
+        b'!' => invalid(pos + 1, TokenError::BangWithoutEqual),
+        b'<' if next == Some(b'=') => token(2, TokenKind::Le),
+        b'<' => token(1, TokenKind::Lt),
+        b'>' if next == Some(b'=') => token(2, TokenKind::Ge),
+        b'>' => token(1, TokenKind::Gt),
         // the whole character, which can be longer than one byte
         _ => {
             let len = input[pos..].chars().next().map_or(1, char::len_utf8);
-            (pos, pos + len, Found::Invalid(ErrorKind::UnexpectedChar))
+            (pos, pos + len, Found::Invalid(TokenError::UnexpectedChar))
         }
     }
 }
@@ -307,7 +193,7 @@ pub fn parse_with_custom_ops<'a>(
         // for example x = 1 y = 2 -> expect an and after x = 1
         parser.error = Some((
             parser.pos,
-            ErrorKind::Expected("'and', 'or', 'xor' or the end of the input"),
+            ErrorKind::Expected("'and', 'or' or the end of the input"),
         ));
     }
 
@@ -319,7 +205,7 @@ pub fn parse_with_custom_ops<'a>(
         // every `None` of a parse function has stored its reason before
         (_, error) => {
             let (pos, kind) = error.unwrap_or((parser.pos, ErrorKind::Expected("a valid query")));
-            Err(ParseError::new(input, pos, kind))
+            Err(parse_error(input, pos, kind))
         }
     }
 }
@@ -449,12 +335,12 @@ impl<'a> Parser<'a> {
         Some(op)
     }
 
-    /// expr := xor ( "or" xor )*
+    /// expr := and ( "or" and )*
     fn parse_expr(&mut self) -> Option<()> {
         let start = self.nodes.len();
 
-        // the rule: AND before XOR before OR
-        self.parse_xor()?;
+        // the rule: AND before OR
+        self.parse_and()?;
         if !self.consume_keyword::<2>(OR) {
             return Some(());
         }
@@ -462,7 +348,7 @@ impl<'a> Parser<'a> {
         // the chain `a or b or c` is one node: its children are all nodes since `start`
         let mut len = 1;
         loop {
-            self.parse_xor()?;
+            self.parse_and()?;
             len += 1;
             if !self.consume_keyword::<2>(OR) {
                 break;
@@ -471,31 +357,6 @@ impl<'a> Parser<'a> {
 
         let size = (self.nodes.len() - start) as u16;
         self.nodes.push(Node::Or { len, size });
-        Some(())
-    }
-
-    /// xor := and ( "xor" and )*
-    #[inline(always)]
-    fn parse_xor(&mut self) -> Option<()> {
-        let start = self.nodes.len();
-
-        self.parse_and()?;
-        if !self.consume_keyword::<3>(XOR) {
-            return Some(());
-        }
-
-        // the chain `a xor b xor c` is one node: an odd number of the children must match
-        let mut len = 1;
-        loop {
-            self.parse_and()?;
-            len += 1;
-            if !self.consume_keyword::<3>(XOR) {
-                break;
-            }
-        }
-
-        let size = (self.nodes.len() - start) as u16;
-        self.nodes.push(Node::Xor { len, size });
         Some(())
     }
 
@@ -549,7 +410,7 @@ impl<'a> Parser<'a> {
                 (ident, Word::Ident) => self.parse_op(ident)?,
                 // an operator without a path: like 'P*'
                 (_, Word::Op(op)) => (None, op),
-                // `and`, `or`, `xor`, `true` or `false`
+                // `and`, `or`, `true` or `false`
                 _ => return self.fail(start, EXPECTED_PREDICATE),
             },
             // an operator without a path: > 5
@@ -707,7 +568,7 @@ impl<'a> Parser<'a> {
 
 /// The estimated number of nodes (and so of values of `oneof` / `between`) of the input.
 ///
-/// The grammar is simple: a query is a list of predicates, combined with `and` / `or` / `xor`,
+/// The grammar is simple: a query is a list of predicates, combined with `and` / `or`,
 /// and a predicate with its logical operator (`a = 1 and `) needs seldom less than 8 bytes.
 /// So a list is allocated once, in the right size, and almost never grows:
 /// the half of the time of a parser like this is spent in the allocator.
@@ -724,7 +585,6 @@ enum Word {
     Not,
     And,
     Or,
-    Xor,
     /// `true` or `false`
     Bool,
     /// `oneof`, `like`, `fuzzy`, `sounds` or `between`
@@ -750,7 +610,6 @@ fn read_word(bytes: &[u8]) -> (usize, Word) {
         3 => match lower_word::<3>(bytes) {
             NOT => Word::Not,
             AND => Word::And,
-            XOR => Word::Xor,
             _ => Word::Ident,
         },
         4 => match lower_word::<4>(bytes) {
@@ -806,7 +665,6 @@ fn count_digits(bytes: &[u8]) -> usize {
 const OR: u64 = lower_word::<2>(b"or");
 const AND: u64 = lower_word::<3>(b"and");
 const NOT: u64 = lower_word::<3>(b"not");
-const XOR: u64 = lower_word::<3>(b"xor");
 const TRUE: u64 = lower_word::<4>(b"true");
 const LIKE: u64 = lower_word::<4>(b"like");
 const FALSE: u64 = lower_word::<5>(b"false");
@@ -892,20 +750,6 @@ mod test {
     #[test_case("(a = 1 and b = 2) and c = 3" => "(and (and a = 1 b = 2) c = 3)")]
     #[test_case("a = 1 and (b = 2 and c = 3)" => "(and a = 1 (and b = 2 c = 3))")]
     #[test_case("a = 1 and b = 2 or c = 3 and d = 4 or e = 5" => "(or (and a = 1 b = 2) (and c = 3 d = 4) e = 5)")]
-    // xor: after `and`, before `or`
-    #[test_case("a = 1 xor b = 2"            => "(xor a = 1 b = 2)")]
-    #[test_case("a = 1 XOR b = 2 xOr c = 3"  => "(xor a = 1 b = 2 c = 3)")]
-    #[test_case("a = 1 or b = 2 xor c = 3"   => "(or a = 1 (xor b = 2 c = 3))")]
-    #[test_case("a = 1 xor b = 2 or c = 3"   => "(or (xor a = 1 b = 2) c = 3)")]
-    #[test_case("a = 1 xor b = 2 and c = 3"  => "(xor a = 1 (and b = 2 c = 3))")]
-    #[test_case("a = 1 and b = 2 xor c = 3"  => "(xor (and a = 1 b = 2) c = 3)")]
-    #[test_case("a = 1 or b = 2 xor c = 3 and d = 4 xor e = 5 or f = 6" => "(or a = 1 (xor b = 2 (and c = 3 d = 4) e = 5) f = 6)")]
-    #[test_case("(a = 1 xor b = 2) xor c = 3" => "(xor (xor a = 1 b = 2) c = 3)")]
-    #[test_case("(a = 1 or b = 2) xor c = 3" => "(xor (or a = 1 b = 2) c = 3)")]
-    #[test_case("not a = 1 xor b = 2"        => "(xor (not a = 1) b = 2)")]
-    #[test_case("not (a = 1 xor b = 2)"      => "(not (xor a = 1 b = 2))")]
-    #[test_case("xor1 = 1 xor xorx = 2"      => "(xor xor1 = 1 xorx = 2)")]
-    #[test_case("x between 1 and 5 xor y = 2" => "(xor x between 1 5 y = 2)")]
     #[test_case("not a = 1"                  => "(not a = 1)")]
     #[test_case("not a = 1 and b = 2"        => "(and (not a = 1) b = 2)")]
     #[test_case("not (a = 1 and b = 2)"      => "(not (and a = 1 b = 2))")]
@@ -921,23 +765,20 @@ mod test {
 
     #[test_case(""                 => (0,  None,          Expected("a path, an operator, 'not' or '('")))]
     #[test_case("x"                => (1,  None,          Expected("an operator")))]
-    #[test_case("x 1"              => (2,  Some("int"),   Expected("an operator")))]
+    #[test_case("x 1"              => (2,  Some(TokenKind::Int),   Expected("an operator")))]
     #[test_case("x ="              => (3,  None,          Expected("a value")))]
-    #[test_case("x = y"            => (4,  Some("ident"), Expected("a value")))]
-    #[test_case("x = 1 y = 2"      => (6,  Some("ident"), Expected("'and', 'or', 'xor' or the end of the input")))]
+    #[test_case("x = y"            => (4,  Some(TokenKind::Ident), Expected("a value")))]
+    #[test_case("x = 1 y = 2"      => (6,  Some(TokenKind::Ident), Expected("'and', 'or' or the end of the input")))]
     #[test_case("x = 1 and"        => (9,  None,          Expected("a path, an operator, 'not' or '('")))]
-    #[test_case("x = 1 xor"        => (9,  None,          Expected("a path, an operator, 'not' or '('")))]
-    #[test_case("xor = 1"          => (0,  Some("xor"),    Expected("a path, an operator, 'not' or '('")))]
-    #[test_case("x = 1 xor xor"    => (10, Some("xor"),    Expected("a path, an operator, 'not' or '('")))]
     #[test_case("(x = 1"           => (6,  None,          Expected("')'")))]
-    #[test_case("x = 1)"           => (5,  Some(")"),     Expected("'and', 'or', 'xor' or the end of the input")))]
-    #[test_case("x between 1 or 2" => (12, Some("or"),    Expected("'and'")))]
-    #[test_case("x oneof 1"           => (8,  Some("int"),   Expected("'('")))]
-    #[test_case("x oneof ()"          => (9,  Some(")"),     Expected("a value")))]
-    #[test_case("x oneof (1 2)"       => (11,  Some("int"),   Expected("',' or ')'")))]
-    #[test_case("x oneof (1,)"        => (11,  Some(")"),     Expected("a value")))]
-    #[test_case("x = 99999999999999999999" => (4, Some("int"), InvalidNumber))]
-    fn parse_err(input: &str) -> (usize, Option<&'static str>, ErrorKind) {
+    #[test_case("x = 1)"           => (5,  Some(TokenKind::RParen),     Expected("'and', 'or' or the end of the input")))]
+    #[test_case("x between 1 or 2" => (12, Some(TokenKind::Or),    Expected("'and'")))]
+    #[test_case("x oneof 1"           => (8,  Some(TokenKind::Int),   Expected("'('")))]
+    #[test_case("x oneof ()"          => (9,  Some(TokenKind::RParen),     Expected("a value")))]
+    #[test_case("x oneof (1 2)"       => (11,  Some(TokenKind::Int),   Expected("',' or ')'")))]
+    #[test_case("x oneof (1,)"        => (11,  Some(TokenKind::RParen),     Expected("a value")))]
+    #[test_case("x = 99999999999999999999" => (4, Some(TokenKind::Int), InvalidNumber))]
+    fn parse_err(input: &str) -> (usize, Option<TokenKind>, ErrorKind) {
         let err = parse(input).unwrap_err();
         (err.pos, err.found, err.kind)
     }
@@ -962,13 +803,13 @@ mod test {
 
     use ErrorKind::*;
 
-    #[test_case("name ends_with 'P'"   => (5,  Some("ident"), UnknownOp))]
-    #[test_case("ends_with 'P'"        => (11, Some("text"),  Expected("an operator")))]
+    #[test_case("name ends_with 'P'"   => (5,  Some(TokenKind::Ident), UnknownOp))]
+    #[test_case("ends_with 'P'"        => (11, Some(TokenKind::Text),  Expected("an operator")))]
     #[test_case("name starts_with"     => (16, None,          Expected("a value")))]
     #[test_case("starts_with"          => (11, None,          Expected("a value")))]
-    #[test_case("name starts_with x"   => (17, Some("ident"), Expected("a value")))]
-    #[test_case("a b c 1"              => (2,  Some("ident"), UnknownOp))]
-    fn parse_custom_err(input: &str) -> (usize, Option<&'static str>, ErrorKind) {
+    #[test_case("name starts_with x"   => (17, Some(TokenKind::Ident), Expected("a value")))]
+    #[test_case("a b c 1"              => (2,  Some(TokenKind::Ident), UnknownOp))]
+    fn parse_custom_err(input: &str) -> (usize, Option<TokenKind>, ErrorKind) {
         let err = parse_with_custom_ops(input, CUSTOM_OPS).unwrap_err();
         (err.pos, err.found, err.kind)
     }
@@ -998,13 +839,13 @@ mod test {
     }
 
     // invalid tokens: there is no lexer, the position is the invalid byte
-    #[test_case("x = 1 #"  => (6, 7, UnexpectedChar))]
-    #[test_case("#"        => (0, 1, UnexpectedChar))]
-    #[test_case("x = -"    => (5, 6, MinusWithoutDigit))]
-    #[test_case("x ! 1"    => (3, 4, BangWithoutEqual))]
-    #[test_case("x = 'abc" => (7, 8, MissingClosingQuote(b'\'')))]
-    #[test_case("x = \"abc" => (7, 8, MissingClosingQuote(b'"')))]
-    #[test_case("x oneof (1, 'a)" => (14, 15, MissingClosingQuote(b'\'')))]
+    #[test_case("x = 1 #"  => (6, 7, ErrorKind::Token(TokenError::UnexpectedChar)))]
+    #[test_case("#"        => (0, 1, ErrorKind::Token(TokenError::UnexpectedChar)))]
+    #[test_case("x = -"    => (5, 6, ErrorKind::Token(TokenError::MinusWithoutDigit)))]
+    #[test_case("x ! 1"    => (3, 4, ErrorKind::Token(TokenError::BangWithoutEqual)))]
+    #[test_case("x = 'abc" => (7, 8, ErrorKind::Token(TokenError::MissingClosingQuote(b'\''))))]
+    #[test_case("x = \"abc" => (7, 8, ErrorKind::Token(TokenError::MissingClosingQuote(b'"'))))]
+    #[test_case("x oneof (1, 'a)" => (14, 15, ErrorKind::Token(TokenError::MissingClosingQuote(b'\''))))]
     fn parse_invalid_token_err(input: &str) -> (usize, usize, ErrorKind) {
         let err = parse(input).unwrap_err();
         assert_eq!(err.found, None);
@@ -1015,10 +856,12 @@ mod test {
     fn err_source() {
         use std::error::Error;
 
-        // there is no lexer, so an invalid token is a kind of the parse error: no error has a source
+        // the same error as the error of the parser with the lexer:
+        // the invalid token is the source of the parse error
         let err = parse("x = 1 #").unwrap_err();
-        assert_eq!(err.kind, UnexpectedChar);
-        assert!(err.source().is_none());
+        assert_eq!(err.kind, ErrorKind::Token(TokenError::UnexpectedChar));
+        assert_eq!(err.source().unwrap().to_string(), "unexpected character");
+        // other errors have no source
         assert!(parse("x = y").unwrap_err().source().is_none());
     }
 
@@ -1090,7 +933,7 @@ mod test {
         assert_eq!(
             err_lines("x = 'äö€' y"),
             [
-                "expected 'and', 'or', 'xor' or the end of the input, found 'ident' at position 14",
+                "expected 'and', 'or' or the end of the input, found 'ident' at position 14",
                 "  x = 'äö€' y",
                 "            ^",
             ]
@@ -1144,7 +987,7 @@ mod test {
             pos: 0,
             end: 1,
             found: None,
-            kind: UnexpectedChar,
+            kind: ErrorKind::Token(TokenError::UnexpectedChar),
             input: Box::default(),
         };
         assert_eq!(err.input(), "");
@@ -1168,7 +1011,11 @@ mod test {
         let err = parse(&format!("{}x !", " ".repeat(MAX_INPUT_LEN - 3))).unwrap_err();
         assert_eq!(
             (err.pos, err.end, err.kind),
-            (MAX_INPUT_LEN, MAX_INPUT_LEN + 1, BangWithoutEqual)
+            (
+                MAX_INPUT_LEN,
+                MAX_INPUT_LEN + 1,
+                ErrorKind::Token(TokenError::BangWithoutEqual)
+            )
         );
     }
 
@@ -1260,7 +1107,7 @@ mod test {
 
         let err = parse("x = 1 and y ! 2").unwrap_err();
         assert_eq!((err.pos, err.end, err.found), (13, 14, None));
-        assert_eq!(err.kind, ErrorKind::BangWithoutEqual);
+        assert_eq!(err.kind, ErrorKind::Token(TokenError::BangWithoutEqual));
         assert_eq!(err.input(), "x = 1 and y ! 2");
         assert_eq!(
             err.to_string(),
@@ -1268,7 +1115,10 @@ mod test {
         );
 
         let err = parse("x = 1 and y = z").unwrap_err();
-        assert_eq!((err.pos, err.end, err.found), (14, 15, Some("ident")));
+        assert_eq!(
+            (err.pos, err.end, err.found),
+            (14, 15, Some(TokenKind::Ident))
+        );
         assert_eq!(err.kind, ErrorKind::Expected("a value"));
     }
 
@@ -1336,15 +1186,13 @@ mod proptests {
     const CUSTOM_OPS: [&str; 1] = ["starts_with"];
 
     /// The pieces of a query: the most random combinations are not valid, but close to it.
-    const PIECES: [&str; 50] = [
+    const PIECES: [&str; 48] = [
         "a",
         "b1",
         "x_y",
         "not",
         "and",
         "or",
-        "xor",
-        "XOR",
         "oneof",
         "like",
         "between",
@@ -1394,7 +1242,7 @@ mod proptests {
     struct Query {
         input: String,
         expected: String,
-        /// A chain of `and` / `or` / `xor` needs parentheses as child of an other node.
+        /// A chain of `and` / `or` needs parentheses as child of an other node.
         is_chain: bool,
     }
 
@@ -1443,14 +1291,13 @@ mod proptests {
         prop_oneof![
             3 => "[a-z][a-z0-9_]{0,4}",
             // keywords as a part of the path
-            1 => "(and|or|xor|not|oneof|true|false|like|between)[a-z0-9_]{1,2}",
+            1 => "(and|or|not|oneof|true|false|like|between)[a-z0-9_]{1,2}",
         ]
         // a single keyword is not a path
         .prop_filter("is a keyword or a custom operator", |path| {
             ![
                 "and",
                 "or",
-                "xor",
                 "not",
                 "oneof",
                 "true",
@@ -1505,7 +1352,7 @@ mod proptests {
                 // a chain is one node
                 (
                     prop::collection::vec(inner.clone(), 2..6),
-                    "[aA][nN][dD]|[oO][rR]|[xX][oO][rR]",
+                    "[aA][nN][dD]|[oO][rR]",
                     whitespace()
                 )
                     .prop_map(|(children, op, ws)| {
@@ -1536,7 +1383,7 @@ mod proptests {
     /// Number of the nodes of the subtree, by walking over the children.
     fn count_nodes(ast: &Ast<'_>, id: NodeId) -> usize {
         match ast.node(id) {
-            Node::And { len, .. } | Node::Or { len, .. } | Node::Xor { len, .. } => {
+            Node::And { len, .. } | Node::Or { len, .. } => {
                 let children = ast.children(id);
                 assert!(*len >= 2);
                 assert_eq!(children.len(), *len as usize);

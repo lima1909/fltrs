@@ -24,8 +24,6 @@ pub enum TokenKind {
     And,
     /// Logical OR
     Or,
-    /// Logical XOR
-    Xor,
     /// NOT
     Not,
 
@@ -103,7 +101,6 @@ impl fmt::Display for TokenKind {
             // Logical
             TokenKind::And => "and",
             TokenKind::Or => "or",
-            TokenKind::Xor => "xor",
             TokenKind::Not => "not",
 
             // Grouping
@@ -285,7 +282,6 @@ impl<'a> Lexer<'a> {
             3 => match lower_word::<3>(ident) {
                 AND => TokenKind::And,
                 NOT => TokenKind::Not,
-                XOR => TokenKind::Xor,
                 _ => TokenKind::Ident,
             },
             4 => match lower_word::<4>(ident) {
@@ -441,7 +437,6 @@ impl<'a> Lexer<'a> {
 const OR: u64 = lower_word::<2>(b"or");
 const AND: u64 = lower_word::<3>(b"and");
 const NOT: u64 = lower_word::<3>(b"not");
-const XOR: u64 = lower_word::<3>(b"xor");
 const TRUE: u64 = lower_word::<4>(b"true");
 const LIKE: u64 = lower_word::<4>(b"like");
 const FALSE: u64 = lower_word::<5>(b"false");
@@ -522,10 +517,6 @@ mod test {
     #[test_case(" oR "            => (Or,    1, 3, "oR"))]
     #[test_case(" AND "           => (And,   1, 4, "AND"))]
     #[test_case("not "            => (Not,   0, 3, "not"))]
-    #[test_case("xor"             => (Xor,   0, 3, "xor"))]
-    #[test_case(" XoR 1"          => (Xor,   1, 4, "XoR"))]
-    #[test_case("xor1"            => (Ident, 0, 4, "xor1"))]
-    #[test_case("xo"              => (Ident, 0, 2, "xo"))]
     #[test_case("OneOf"              => (OneOf,    0, 5, "OneOf"))]
     #[test_case("like"            => (Like,    0, 4, "like"))]
     #[test_case(" LiKe 1"         => (Like,    1, 5, "LiKe"))]
@@ -679,7 +670,6 @@ mod test {
     #[test_case(Between => "between")]
     #[test_case(And => "and")]
     #[test_case(Or => "or")]
-    #[test_case(Xor => "xor")]
     #[test_case(Not => "not")]
     #[test_case(Ident => "ident")]
     #[test_case(LParen => "(")]
@@ -854,8 +844,8 @@ mod proptests {
         })
     }
 
-    const KEYWORDS: [&str; 11] = [
-        "or", "xor", "oneof", "and", "not", "true", "like", "false", "fuzzy", "sounds", "between",
+    const KEYWORDS: [&str; 10] = [
+        "or", "oneof", "and", "not", "true", "like", "false", "fuzzy", "sounds", "between",
     ];
 
     fn token() -> impl Strategy<Value = Tok> {
@@ -874,7 +864,6 @@ mod proptests {
             .prop_map(|(kind, s)| same(kind, s.to_string())),
             keyword(And, "and"),
             keyword(Or, "or"),
-            keyword(Xor, "xor"),
             keyword(Not, "not"),
             keyword(OneOf, "oneof"),
             keyword(Like, "like"),

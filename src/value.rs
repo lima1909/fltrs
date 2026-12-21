@@ -176,21 +176,21 @@ mod test {
         assert_eq!(10.as_string(), Value::Int(10).as_string());
 
         assert!(10u128 == Value::Int(10));
-        assert!(10 as u8 > Value::Int(9));
+        assert!(10u8 > Value::Int(9));
         assert!(10u16 < Value::Int(11));
 
         assert!(10usize == Value::Int(10));
-        assert!(10 as u32 > Value::Int(9));
+        assert!(10u32 > Value::Int(9));
         assert!(10u64 < Value::Int(11));
         assert!(10i8 < Value::Int(12));
     }
 
     #[test]
     fn cmp_number_float() {
-        assert!(10.2 as f32 == Value::Float(10.2));
-        assert!(10.2 as f64 == Value::Float(10.2));
-        assert!(10.2 as f32 > Value::Float(9.3));
-        assert!((10.2 as f32) < Value::Float(11.3));
+        assert!(10.2f32 == Value::Float(10.2));
+        assert!(10.2f64 == Value::Float(10.2));
+        assert!(10.2f32 > Value::Float(9.3));
+        assert!((10.2f32) < Value::Float(11.3));
 
         assert_eq!(10.2f32.as_string(), Value::Float(10.2).as_string());
 
@@ -216,9 +216,9 @@ mod test {
 
     #[test]
     fn cmp_string() {
-        assert!(String::from("foo") == Value::Text("foo".into()));
-        assert!(String::from("foo") > String::from("bar"));
-        assert!(String::from("foo") > Value::Text("bar".into()));
+        assert!("foo" == Value::Text("foo".into()));
+        assert!("foo" > "bar");
+        assert!("foo" > Value::Text("bar".into()));
 
         assert!("foo" == Value::Text("foo".into()));
         assert!("foo" > Value::Text("bar".into()));
