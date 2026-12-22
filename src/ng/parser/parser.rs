@@ -149,6 +149,33 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /*
+    1)  exampe query: a = 1 and (b = 2 or c = 3)
+
+    Index	Node	            Details
+    ---------------------------------------------------------------------------------------------------------
+    0	        Node::Predicate	    path: Some("a"), op: Op::Eq, values: Values::One(Value::Int(1))
+    1	        Node::Predicate	    path: Some("b"), op: Op::Eq, values: Values::One(Value::Int(2))
+    2	        Node::Predicate	    path: Some("c"), op: Op::Eq, values: Values::One(Value::Int(3))
+    3	        Node::Or	    len: 2 (2 children [1, 2]), size: 2 (start = 1; nodes.len - start; 3 - 1)
+    4	        Node::And	    len: 2 (2 children [0, 3]), size: 4 (start = 0; nodes.len - start; 4 - 0)
+
+
+    2)  exampe query: a = 1 and not not (b = 2 or c = 3) and d = 4
+
+    Index	Node	            Details
+    ---------------------------------------------------------------------------------------------------------
+    0	        Node::Predicate	    path: Some("a"), op: Op::Eq, values: Values::One(Value::Int(1))
+    1	        Node::Predicate	    path: Some("b"), op: Op::Eq, values: Values::One(Value::Int(2))
+    2	        Node::Predicate	    path: Some("c"), op: Op::Eq, values: Values::One(Value::Int(3))
+    3	        Node::Or	    len: 2 (2 children [1, 2]), size: 2  (start = 1; nodes.len - start; 3 - 1)
+    4	        Node::Not	    child is direct before: Index 3 (Or)
+    5	        Node::Not	    child is direct before: Index 4 (Not)
+    6	        Node::Predicate	    path: Some("d"), op: Op::Eq, values: Values::One(Value::Int(4))
+    7	        Node::And	    len: 3 (3 children [6, 5, 0], size: 7  (start = 0; nodes.len - start; 7 (0..6) - 0)
+
+    */
+
     /// expr := and ( "or" and )*
     fn parse_expr(&mut self) -> Result<()> {
         let start = self.nodes.len();

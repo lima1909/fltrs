@@ -206,7 +206,6 @@ impl<'a> Ast<'a> {
     fn fmt_children(&self, name: &str, id: NodeId, fm: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(fm, "({name}")?;
         // in the order of the nodes: from the first to the last
-        //TODO: is this allocation (collect) necessary? needs a DoubleEndedIterator for reverse
         let mut children: Vec<NodeId> = self.children(id).collect();
         children.reverse();
         for child in children {
@@ -251,6 +250,33 @@ impl<'s, 'a> Children<'s, 'a> {
 
 impl Iterator for Children<'_, '_> {
     type Item = NodeId;
+
+    /*
+    1)  exampe query: a = 1 and (b = 2 or c = 3)
+
+
+    Index	Node	            Details
+    ---------------------------------------------------------------------------------------------------------
+    0	        Node::Predicate	    path: Some("a"), op: Op::Eq, values: Values::One(Value::Int(1))
+    1	        Node::Predicate	    path: Some("b"), op: Op::Eq, values: Values::One(Value::Int(2))
+    2	        Node::Predicate	    path: Some("c"), op: Op::Eq, values: Values::One(Value::Int(3))
+    3	        Node::Or	    len: 2 (2 children [1, 2]), size: 2 (start = 1; nodes.len - start; 3 - 1)
+    4	        Node::And	    len: 2 (2 children [0, 3]), size: 4 (start = 0; nodes.len - start; 4 - 0)
+
+    Index:  [0]     [1]     [2]     [3]                 [4]
+    Node:   a = 1   b = 2   c = 3   Or(len=2, size=2)   And(len=2, size=4)
+
+    * start with root (ast.root()), this is index 4 (And) => Children::new(&nodes, 4)
+        - rootID: 4 (And)
+            - next: Or  => Some(3) , children: 3 ('Or', direct left: id(4) - 1 = 3)
+            - next: a=1 => Some(0) , id = 3 (OR), 2 (size of Or), 1 is or himself: 3 - (2 + 1) = 0
+            - next: None
+        - rootID: 3 (Or)
+            - next: c=3 => Some(2) , children: 2 ('c=3', direct left: id(3) - 1 = 2)
+            - next: b=2 => Some(1) , id = 2 (c=3), 0 (no size), 1 is or himself: 2 - (0 + 1) = 1
+            - next: None
+
+    */
 
     #[inline]
     fn next(&mut self) -> Option<NodeId> {
