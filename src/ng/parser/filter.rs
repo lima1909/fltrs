@@ -142,11 +142,14 @@ impl<T> Cmp<T> {
         )
     }
 
-    /// `values` are the values of the predicate, already converted.
-    pub fn new(op: Op, values: Vec<T>) -> Result<Self, CheckError> {
-        //TODO: can we use &[T] or intoiter
-        let mut values = values.into_iter();
-        let mut next = || values.next().ok_or(CheckError::Value(0));
+    /// `values` are the values of the predicate, already converted. They are taken
+    /// one by one: only `oneof` needs a list, all other operators have no allocation.
+    /// The first error of `values` is the error of the comparison.
+    pub fn new(
+        op: Op,
+        mut values: impl Iterator<Item = Result<T, CheckError>>,
+    ) -> Result<Self, CheckError> {
+        let mut next = || values.next().unwrap_or(Err(CheckError::Value(0)));
         Ok(match op {
             Op::Eq => Cmp::Eq(next()?),
             Op::Neq => Cmp::Ne(next()?),
@@ -155,7 +158,15 @@ impl<T> Cmp<T> {
             Op::Gt => Cmp::Gt(next()?),
             Op::Ge => Cmp::Ge(next()?),
             Op::Between => Cmp::Between(next()?, next()?),
-            Op::OneOf => Cmp::OneOf(values.collect()),
+            Op::OneOf => {
+                // not `collect`: with a `Result` it does not know the len and the
+                // list has to grow
+                let mut list = Vec::with_capacity(values.size_hint().0);
+                for value in values {
+                    list.push(value?);
+                }
+                Cmp::OneOf(list.into())
+            }
             _ => return Err(CheckError::Op),
         })
     }
@@ -181,7 +192,7 @@ impl<T> Cmp<T> {
     }
 }
 
-impl<T> Cmp<T> {
+impl<T: fmt::Display> Cmp<T> {
     /// Writes the comparison like it is written in a query, `value` writes one value.
     fn fmt_with(
         &self,
@@ -227,16 +238,16 @@ impl<T: fmt::Display> fmt::Display for Cmp<T> {
     }
 }
 
-/// Converts all values, the first value without a result is the error.
-fn convert<T>(
-    values: &[Value<'_>],
-    to: impl Fn(&Value<'_>) -> Option<T>,
-) -> Result<Vec<T>, CheckError> {
+/// Converts the values one by one, a value without a result is an error with its
+/// position.
+fn convert<'v, T>(
+    values: &'v [Value<'_>],
+    to: impl Fn(&Value<'_>) -> Option<T> + 'v,
+) -> impl Iterator<Item = Result<T, CheckError>> + 'v {
     values
         .iter()
         .enumerate()
-        .map(|(i, value)| to(value).ok_or(CheckError::Value(i)))
-        .collect()
+        .map(move |(i, value)| to(value).ok_or(CheckError::Value(i)))
 }
 
 // ---------- integers ----------
@@ -360,7 +371,7 @@ fn float_check(op: Op, values: &[Value<'_>]) -> Result<Cmp<f64>, CheckError> {
         Value::Int(int) => Some(int as f64),
         Value::Float(float) => Some(float),
         _ => None,
-    })?;
+    });
     Cmp::new(op, floats)
 }
 
@@ -394,11 +405,10 @@ impl Filterable for bool {
         if !matches!(op, Op::Eq | Op::Neq | Op::OneOf) {
             return Err(CheckError::Op);
         }
-        //TODO: can i use an iterator instead?
         let bools = convert(values, |value| match *value {
             Value::Bool(bool) => Some(bool),
             _ => None,
-        })?;
+        });
         Cmp::new(op, bools)
     }
 
@@ -527,7 +537,7 @@ fn text_check(op: Op, values: &[Value<'_>]) -> Result<TextCheck, CheckError> {
             if !Cmp::<Box<str>>::supports(op) {
                 return Err(CheckError::Op);
             }
-            let texts = convert(values, |value| text(value).map(Box::from))?;
+            let texts = convert(values, |value| text(value).map(Box::from));
             Text::Cmp(Cmp::new(op, texts)?)
         }
     }))
@@ -570,7 +580,7 @@ impl Filterable for String {
 // ---------- filter ----------
 
 /// Index of a [`Step`] or one of the two results.
-type Target = u32;
+type Target = u16;
 
 /// The item matches.
 const TRUE: Target = Target::MAX;
