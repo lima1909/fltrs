@@ -44,6 +44,8 @@ pub enum TokenKind {
     Float,
     /// Text in single or double quotes. The token spans the content without the quotes: ^(?:"[a-zA-Z][a-zA-Z0-9_]*"|'[a-zA-Z][a-zA-Z0-9_]*')$.
     Text,
+    /// A placeholder for a value: \$[0-9]+
+    Param,
 
     /// The end of the input, the lexer returns it again and again.
     Eof,
@@ -58,6 +60,8 @@ pub enum TokenError {
     BangWithoutEqual,
     /// A `-` without a digit. The token is the byte behind the `-`.
     MinusWithoutDigit,
+    /// A `$` without a digit: a placeholder is `$1`. The token is the byte behind the `$`.
+    DollarWithoutDigit,
     /// A text without the closing quote, with the opening quote: `"` or `'`.
     /// The token is the last byte of the input.
     MissingClosingQuote(u8),
@@ -71,6 +75,7 @@ impl fmt::Display for TokenError {
         match self {
             TokenError::BangWithoutEqual => fm.write_str("expected '=' after '!'"),
             TokenError::MinusWithoutDigit => fm.write_str("expected a digit after '-'"),
+            TokenError::DollarWithoutDigit => fm.write_str("expected a digit after '$'"),
             TokenError::MissingClosingQuote(quote) => {
                 write!(fm, "missing closing quote: '{}'", *quote as char)
             }
@@ -113,6 +118,7 @@ impl fmt::Display for TokenKind {
             TokenKind::Int => "int",
             TokenKind::Float => "float",
             TokenKind::Text => "text",
+            TokenKind::Param => "placeholder",
 
             TokenKind::Eof => "end of the input",
             TokenKind::Error(_) => "invalid token",
@@ -219,6 +225,15 @@ impl<'a> Lexer<'a> {
                 } else {
                     // a single - is not a valid token
                     self.error_token(self.pos + 1, TokenError::MinusWithoutDigit)
+                }
+            }
+            b'$' => {
+                if self.peek_is_digit() {
+                    let len = 1 + count_digits(&self.bytes()[self.pos + 1..]);
+                    self.token(TokenKind::Param, len)
+                } else {
+                    // a single $ is not a valid token
+                    self.error_token(self.pos + 1, TokenError::DollarWithoutDigit)
                 }
             }
             b'=' => self.token(TokenKind::Eq, 1),
@@ -541,6 +556,10 @@ mod test {
     #[test_case(r#""äö€""#        => (Text, 1, 8, "äö€"))]
     #[test_case(r#""🚀""#         => (Text, 1, 5, "🚀"))]
     #[test_case(r#""true and (""# => (Text, 1, 11, "true and ("))]
+    #[test_case("$1"              => (Param, 0, 2, "$1"))]
+    #[test_case(" $65535 "        => (Param, 1, 7, "$65535"))]
+    #[test_case("$12a"            => (Param, 0, 3, "$12"))]
+    #[test_case("$1.5"            => (Param, 0, 2, "$1"))]
     #[test_case("0"               => (Int,   0, 1, "0"))]
     #[test_case("42"              => (Int,   0, 2, "42"))]
     #[test_case(" 42 "            => (Int,   1, 3, "42"))]
@@ -597,6 +616,10 @@ mod test {
     #[test_case("-"        => (TokenError::MinusWithoutDigit, 1, 2))]
     #[test_case("-a"       => (TokenError::MinusWithoutDigit, 1, 2))]
     #[test_case("- 1"      => (TokenError::MinusWithoutDigit, 1, 2))]
+    #[test_case("$"        => (TokenError::DollarWithoutDigit, 1, 2))]
+    #[test_case("$a"       => (TokenError::DollarWithoutDigit, 1, 2))]
+    #[test_case("$ 1"      => (TokenError::DollarWithoutDigit, 1, 2))]
+    #[test_case("$-1"      => (TokenError::DollarWithoutDigit, 1, 2))]
     #[test_case("!"        => (TokenError::BangWithoutEqual, 1, 2))]
     #[test_case("!a"       => (TokenError::BangWithoutEqual, 1, 2))]
     #[test_case("&"        => (TokenError::UnexpectedChar, 0, 1))]
@@ -679,6 +702,7 @@ mod test {
     #[test_case(Int => "int")]
     #[test_case(Float => "float")]
     #[test_case(Text => "text")]
+    #[test_case(Param => "placeholder")]
     #[test_case(Eof => "end of the input")]
     #[test_case(Error(TokenError::UnexpectedChar) => "invalid token")]
     fn display(kind: TokenKind) -> String {
@@ -687,6 +711,7 @@ mod test {
 
     #[test_case(TokenError::BangWithoutEqual => "expected '=' after '!'")]
     #[test_case(TokenError::MinusWithoutDigit => "expected a digit after '-'")]
+    #[test_case(TokenError::DollarWithoutDigit => "expected a digit after '$'")]
     #[test_case(TokenError::MissingClosingQuote(b'"') => "missing closing quote: '\"'")]
     #[test_case(TokenError::MissingClosingQuote(b'\'') => "missing closing quote: '''")]
     #[test_case(TokenError::UnexpectedChar => "unexpected character")]

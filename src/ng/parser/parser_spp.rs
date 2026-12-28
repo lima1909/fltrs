@@ -110,6 +110,10 @@ fn describe(input: &str, pos: usize) -> (usize, usize, Found) {
                 },
             )
         }
+        b'$' if matches!(next, Some(b'0'..=b'9')) => {
+            token(1 + count_digits(&bytes[pos + 1..]), TokenKind::Param)
+        }
+        b'$' => invalid(pos + 1, TokenError::DollarWithoutDigit),
         b'=' => token(1, TokenKind::Eq),
         b'(' => token(1, TokenKind::LParen),
         b')' => token(1, TokenKind::RParen),
@@ -506,7 +510,7 @@ impl<'a> Parser<'a> {
         Some(Values::Many { pos, len })
     }
 
-    /// value := BOOL | INT | FLOAT | TEXT
+    /// value := BOOL | INT | FLOAT | TEXT | PARAM
     #[inline(always)]
     fn parse_value(&mut self) -> Option<Value<'a>> {
         let bytes = self.bytes();
@@ -543,6 +547,17 @@ impl<'a> Parser<'a> {
                 match value {
                     Some(value) => (value, end),
                     None => return self.fail(start, ErrorKind::InvalidNumber),
+                }
+            }
+            // a placeholder: \$[0-9]+, the number starts with 1
+            Some(b'$') => {
+                let end = start + 1 + count_digits(&bytes[start + 1..]);
+                if end == start + 1 {
+                    return self.fail(start, EXPECTED_VALUE);
+                }
+                match self.input[start + 1..end].parse() {
+                    Ok(number @ 1..) => (Value::Param(number), end),
+                    _ => return self.fail(start, ErrorKind::InvalidParam),
                 }
             }
             Some(b't' | b'T') if self.is_keyword::<4>(TRUE) => (Value::Bool(true), start + 4),
@@ -759,6 +774,14 @@ mod test {
     #[test_case("not( (= 1 or = 5) and > 1)" => "(not (and (or = 1 = 5) > 1))")]
     #[test_case("x between 1 and 5 and y = 2" => "(and x between 1 5 y = 2)")]
     #[test_case("x oneof (1, 2) or y oneof (3)"    => "(or x oneof 1 2 y oneof 3)")]
+    #[test_case("x = $1"                         => "x = $1")]
+    #[test_case("> $12"                          => "> $12")]
+    #[test_case("x=$1 and y!=$1"                 => "(and x = $1 y != $1)")]
+    #[test_case("x between $1 and $2"            => "x between $1 $2")]
+    #[test_case("x between 1 and $1"             => "x between 1 $1")]
+    #[test_case("x oneof ($2, 5, $1)"            => "x oneof $2 5 $1")]
+    #[test_case("x like $1 or x = $65535"        => "(or x like $1 x = $65535)")]
+    #[test_case("x = $007"                       => "x = $7")]
     fn parse_ok(input: &str) -> String {
         parse(input).unwrap().to_string()
     }
@@ -778,6 +801,13 @@ mod test {
     #[test_case("x oneof (1 2)"       => (11,  Some(TokenKind::Int),   Expected("',' or ')'")))]
     #[test_case("x oneof (1,)"        => (11,  Some(TokenKind::RParen),     Expected("a value")))]
     #[test_case("x = 99999999999999999999" => (4, Some(TokenKind::Int), InvalidNumber))]
+    #[test_case("x = $0"           => (4,  Some(TokenKind::Param), InvalidParam))]
+    #[test_case("x = $000"         => (4,  Some(TokenKind::Param), InvalidParam))]
+    #[test_case("x = $65536"       => (4,  Some(TokenKind::Param), InvalidParam))]
+    #[test_case("x oneof (1, $99999999999999999999)" => (12, Some(TokenKind::Param), InvalidParam))]
+    #[test_case("$1 = 1"           => (0,  Some(TokenKind::Param), Expected("a path, an operator, 'not' or '('")))]
+    #[test_case("x $1"             => (2,  Some(TokenKind::Param), Expected("an operator")))]
+    #[test_case("x = $1 $2"        => (7,  Some(TokenKind::Param), Expected("'and', 'or' or the end of the input")))]
     fn parse_err(input: &str) -> (usize, Option<TokenKind>, ErrorKind) {
         let err = parse(input).unwrap_err();
         (err.pos, err.found, err.kind)
@@ -842,6 +872,9 @@ mod test {
     #[test_case("x = 1 #"  => (6, 7, ErrorKind::Token(TokenError::UnexpectedChar)))]
     #[test_case("#"        => (0, 1, ErrorKind::Token(TokenError::UnexpectedChar)))]
     #[test_case("x = -"    => (5, 6, ErrorKind::Token(TokenError::MinusWithoutDigit)))]
+    #[test_case("x = $"    => (5, 6, ErrorKind::Token(TokenError::DollarWithoutDigit)))]
+    #[test_case("x = $a"   => (5, 6, ErrorKind::Token(TokenError::DollarWithoutDigit)))]
+    #[test_case("x between 1 and $" => (17, 18, ErrorKind::Token(TokenError::DollarWithoutDigit)))]
     #[test_case("x ! 1"    => (3, 4, ErrorKind::Token(TokenError::BangWithoutEqual)))]
     #[test_case("x = 'abc" => (7, 8, ErrorKind::Token(TokenError::MissingClosingQuote(b'\''))))]
     #[test_case("x = \"abc" => (7, 8, ErrorKind::Token(TokenError::MissingClosingQuote(b'"'))))]
@@ -1186,7 +1219,10 @@ mod proptests {
     const CUSTOM_OPS: [&str; 1] = ["starts_with"];
 
     /// The pieces of a query: the most random combinations are not valid, but close to it.
-    const PIECES: [&str; 48] = [
+    const PIECES: [&str; 51] = [
+        "$1",
+        "$0",
+        "$",
         "a",
         "b1",
         "x_y",
@@ -1276,6 +1312,7 @@ mod proptests {
                 (float, expected)
             }),
             "'[a-z ä(),=]{0,5}'".prop_map(|text| (text.clone(), text)),
+            (1..=u16::MAX).prop_map(|number| (format!("${number}"), format!("${number}"))),
             "\"[a-z ']{0,5}\"".prop_map(|text| {
                 let expected = format!("'{}'", &text[1..text.len() - 1]);
                 (text, expected)

@@ -349,6 +349,19 @@ impl<'a> Not for Expr<'a> {
     }
 }
 
+/// A placeholder for a value, which is not a part of the query: `gt("age", param(1))`
+/// is `age > $1`. It can be used like every other value, also for [`between`] and [`oneof`].
+/// The value is set by [`Filter::compile_with`](super::filter::Filter::compile_with).
+///
+/// # Panics
+///
+/// Panics, if the `number` is `0`: the first placeholder is `1`.
+#[track_caller]
+pub fn param(number: u16) -> Value<'static> {
+    assert!(number > 0, "the first placeholder is 1");
+    Value::Param(number)
+}
+
 impl From<bool> for Value<'_> {
     fn from(value: bool) -> Self {
         Value::Bool(value)
@@ -392,6 +405,29 @@ mod test {
         let ast = expr.into_ast();
         assert_eq!(ast, parser::parse(query).unwrap(), "{query}");
         assert_eq!(ast, parser_spp::parse(query).unwrap(), "{query}");
+    }
+
+    #[test]
+    fn params() {
+        check(eq("x", param(1)), "x = $1");
+        check(gt(None, param(65535)), "> $65535");
+        check(like("name", param(2)), "name like $2");
+        check(between("x", param(1), param(2)), "x between $1 and $2");
+        check(between("x", 1, param(1)), "x between 1 and $1");
+        check(
+            oneof("x", [param(2), Value::Int(5), param(1)]),
+            "x oneof ($2, 5, $1)",
+        );
+        check(
+            and([eq("x", param(1)), not(ne("y", param(1)))]),
+            "x = $1 and not y != $1",
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the first placeholder is 1")]
+    fn param_zero() {
+        param(0);
     }
 
     #[test]

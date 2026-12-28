@@ -34,11 +34,32 @@
 //!   There is no escape character.
 //! - `sounds`, `fuzzy` and custom operators are not supported yet.
 //!
+//! # Placeholders
+//!
+//! A value of a query can be a placeholder: `$1`, `$2`, ... The query is parsed (and
+//! optimized) only once and [`Filter::compile_with`] sets the values:
+//!
+//! ```
+//! use fltrs::ng::parser::{filter::Filter, parser::parse};
+//!
+//! let ast = parse("between $1 and $2 or = $1")?;
+//!
+//! let filter = Filter::<i32>::compile_with(&ast, &[3.into(), 5.into()])?;
+//! assert!(filter.matches(&4));
+//! assert!(!filter.matches(&7));
+//!
+//! let filter = Filter::<i32>::compile_with(&ast, &[7.into(), 9.into()])?;
+//! assert!(filter.matches(&7));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! A text is used as it is, so it needs no quotes and it can not change the query.
+//!
 //! An item is checked in a loop, without recursion: the logic of the query is translated
 //! into jumps, so a predicate, which is not needed for the result, is skipped.
 //! Only [`Filter::compile`] uses recursion and the nesting of the query is not limited,
 //! see [`parse`](super::parser::parser::parse).
-use super::ast::{Ast, Node, NodeId, Op, Value};
+use super::ast::{Ast, Node, NodeId, Op, Predicate, Value};
 use std::borrow::Borrow;
 use std::fmt;
 
@@ -53,6 +74,8 @@ pub enum FilterError {
         /// The type of the items.
         item: &'static str,
     },
+    /// The placeholder with this number has no value: `$2`, but there is only one value.
+    Param(u16),
     /// The value has not the type of the items: `> 'abc'` for a number.
     Value {
         op: Op,
@@ -75,6 +98,9 @@ impl fmt::Display for FilterError {
                     fm,
                     "the operator '{op}' is not supported for the type {item}"
                 )
+            }
+            FilterError::Param(number) => {
+                write!(fm, "the placeholder ${number} has no value")
             }
             FilterError::Value { op, value, item } => write!(
                 fm,
@@ -603,9 +629,61 @@ struct Step<C> {
 struct Compiler<'s, 'a, T: Filterable + ?Sized> {
     ast: &'s Ast<'a>,
     steps: Vec<Step<T::Check>>,
+    /// The values for the placeholders: the first one is the value of `$1`.
+    params: &'s [Value<'s>],
+    /// The values of a predicate with more than one value, with the values of its
+    /// placeholders. It is only used for placeholders and it is one list for all predicates.
+    bound: Vec<Value<'s>>,
 }
 
-impl<T: Filterable + ?Sized> Compiler<'_, '_, T> {
+impl<'s, T: Filterable + ?Sized> Compiler<'s, '_, T> {
+    fn param(&self, number: u16) -> Result<Value<'s>, FilterError> {
+        // the first placeholder is `$1`
+        (number as usize)
+            .checked_sub(1)
+            .and_then(|i| self.params.get(i))
+            .copied()
+            .ok_or(FilterError::Param(number))
+    }
+
+    /// Translates a predicate. A placeholder is replaced by its value before, so
+    /// [`Filterable::check`] does not know it.
+    fn check(&mut self, predicate: &Predicate<'s>) -> Result<T::Check, FilterError> {
+        if let Some(path) = predicate.path {
+            return Err(FilterError::Path(path.into()));
+        }
+        let one;
+        let values: &[Value<'s>] = match self.ast.values(predicate) {
+            // the most predicates have one value: no list
+            [Value::Param(number)] => {
+                one = [self.param(*number)?];
+                &one
+            }
+            values if values.iter().any(|value| matches!(value, Value::Param(_))) => {
+                self.bound.clear();
+                for value in values {
+                    let value = match *value {
+                        Value::Param(number) => self.param(number)?,
+                        value => value,
+                    };
+                    self.bound.push(value);
+                }
+                &self.bound
+            }
+            values => values,
+        };
+
+        let op = predicate.op;
+        T::check(op, values).map_err(|err| match err {
+            CheckError::Op => FilterError::Op { op, item: T::NAME },
+            CheckError::Value(i) => FilterError::Value {
+                op,
+                value: values.get(i).map(Value::to_string).unwrap_or_default(),
+                item: T::NAME,
+            },
+        })
+    }
+
     /// The children in the order, in which they are checked: [`Ast::children`] returns
     /// the child, which the optimizer wants to be checked first, at first.
     fn children(&self, id: NodeId) -> Vec<NodeId> {
@@ -645,18 +723,7 @@ impl<T: Filterable + ?Sized> Compiler<'_, '_, T> {
                 next
             }
             Node::Predicate(predicate) => {
-                if let Some(path) = predicate.path {
-                    return Err(FilterError::Path(path.into()));
-                }
-                let (op, values) = (predicate.op, self.ast.values(&predicate));
-                let check = T::check(op, values).map_err(|err| match err {
-                    CheckError::Op => FilterError::Op { op, item: T::NAME },
-                    CheckError::Value(i) => FilterError::Value {
-                        op,
-                        value: values.get(i).map(Value::to_string).unwrap_or_default(),
-                        item: T::NAME,
-                    },
-                })?;
+                let check = self.check(&predicate)?;
 
                 // the nodes of an `Ast` are counted with `u16`, so this is always a `Target`
                 let target = self.steps.len() as Target;
@@ -684,10 +751,24 @@ pub struct Filter<T: Filterable + ?Sized> {
 
 impl<T: Filterable + ?Sized> Filter<T> {
     /// Translates the query. The [`Ast`] is not needed afterwards.
+    ///
+    /// A query with a placeholder (`$1`) is an error: [`Filter::compile_with`]
     pub fn compile(ast: &Ast<'_>) -> Result<Self, FilterError> {
+        Self::compile_with(ast, &[])
+    }
+
+    /// Translates a query with placeholders: `params` are their values, the first one is
+    /// the value of `$1`. A value is checked like a value of the query, so the error for a
+    /// value with a wrong type is the [`FilterError::Value`].
+    ///
+    /// The [`Ast`] is not changed, so it can be translated again with other values. The
+    /// values are not needed afterwards. A value without a placeholder is ignored.
+    pub fn compile_with(ast: &Ast<'_>, params: &[Value<'_>]) -> Result<Self, FilterError> {
         let mut compiler = Compiler::<T> {
             ast,
             steps: Vec::with_capacity(ast.nodes.len()),
+            params,
+            bound: Vec::new(),
         };
         let entry = compiler.nodes_to_steps(ast.root(), TRUE, FALSE)?;
 
@@ -1181,6 +1262,161 @@ mod tests {
         );
     }
 
+    /// The items, which match the query with these values for its placeholders: with
+    /// both parsers, with and without the optimizer.
+    fn hits_with<T: Filterable + Clone + PartialEq + fmt::Debug>(
+        input: &str,
+        params: &[Value<'_>],
+        items: &[T],
+    ) -> Vec<T> {
+        let ast = parse(input).unwrap();
+        assert_eq!(ast, parser_spp::parse(input).unwrap(), "{input}");
+        let run = |ast: &Ast<'_>| -> Vec<T> {
+            let filter = Filter::<T>::compile_with(ast, params).unwrap();
+            items
+                .iter()
+                .filter(|item| filter.matches(item))
+                .cloned()
+                .collect()
+        };
+        let hits = run(&ast);
+        assert_eq!(hits, run(&optimize(ast)), "{input}");
+        hits
+    }
+
+    #[test]
+    fn params() {
+        let ints = [1i64, 2, 3, 4, 5, 6, 7, 8, 9];
+        assert_eq!(hits_with("> $1", &[7.into()], &ints), [8, 9]);
+        assert_eq!(hits_with("> $1", &[7.5.into()], &ints), [8, 9]);
+        assert_eq!(hits_with("not = $1", &[1.into()], &ints), ints[1..]);
+        assert_eq!(
+            hits_with(
+                "between $1 and $2 or = $3",
+                &[2.into(), 4.into(), 9.into()],
+                &ints
+            ),
+            [2, 3, 4, 9]
+        );
+        assert_eq!(hits_with("between 2 and $1", &[3.into()], &ints), [2, 3]);
+        assert_eq!(
+            hits_with("oneof ($2, 5, $1)", &[1.into(), 9.into()], &ints),
+            [1, 5, 9]
+        );
+        // a placeholder can be used more than once and the order does not matter
+        assert_eq!(
+            hits_with(
+                "< $2 and != $1 or = $2 or > $1 and < 5",
+                &[3.into(), 8.into()],
+                &ints
+            ),
+            [1, 2, 4, 5, 6, 7, 8]
+        );
+        // a value without a placeholder is ignored
+        assert_eq!(hits_with("= $1", &[2.into(), 3.into()], &ints), [2]);
+        assert_eq!(hits_with("= 2", &[3.into()], &ints), [2]);
+
+        assert_eq!(hits_with("> $1", &[1.5.into()], &[1.0f64, 1.5, 2.0]), [2.0]);
+        assert_eq!(hits_with("= $1", &[false.into()], &[true, false]), [false]);
+
+        let texts = ["Paul", "Peter", "it's", "say \"hi\"", "' or = 'Paul"].map(String::from);
+        assert_eq!(
+            hits_with("like $1", &["P%".into()], &texts),
+            ["Paul", "Peter"]
+        );
+        assert_eq!(
+            hits_with("like $1 and != $2", &["P%".into(), "Paul".into()], &texts),
+            ["Peter"]
+        );
+        // the text is not a part of the query: every character is allowed
+        assert_eq!(hits_with("= $1", &["it's".into()], &texts), ["it's"]);
+        assert_eq!(
+            hits_with(
+                "oneof ($1, $2)",
+                &["say \"hi\"".into(), "' or = 'Paul".into()],
+                &texts
+            ),
+            ["say \"hi\"", "' or = 'Paul"]
+        );
+        let name = String::from("Peter");
+        assert_eq!(hits_with("= $1", &[(&name).into()], &texts), ["Peter"]);
+    }
+
+    #[test]
+    fn params_reuse_the_query() {
+        // the query is parsed and optimized only once
+        let ast = optimize(parse("> $1 and <= $2").unwrap());
+        let ints = [1i32, 2, 3, 4, 5];
+        for (lower, upper, expected) in [(1, 3, &ints[1..3]), (3, 9, &ints[3..]), (5, 1, &[])] {
+            let filter = Filter::<i32>::compile_with(&ast, &[lower.into(), upper.into()]).unwrap();
+            let hits: Vec<i32> = ints.iter().filter(|i| filter.matches(i)).copied().collect();
+            assert_eq!(hits, expected);
+        }
+        // the values are shown, not the placeholders
+        let filter = Filter::<i32>::compile_with(&ast, &[1.into(), 3.into()]).unwrap();
+        assert!(filter.to_string().contains("> 1"), "{filter}");
+        assert!(filter.to_string().contains("<= 3"), "{filter}");
+    }
+
+    fn error_with<T: Filterable + ?Sized>(input: &str, params: &[Value<'_>]) -> String {
+        let ast = parse(input).unwrap();
+        let err = Filter::<T>::compile_with(&ast, params).err().unwrap();
+        // the optimizer does not change the error
+        let optimized = Filter::<T>::compile_with(&optimize(ast), params).err();
+        assert_eq!(optimized.as_ref(), Some(&err), "{input}");
+        err.to_string()
+    }
+
+    #[test]
+    fn params_errors() {
+        // without values
+        assert_eq!(error::<i64>("= $1"), "the placeholder $1 has no value");
+        assert_eq!(
+            error::<str>("= 'a' or like $2"),
+            "the placeholder $2 has no value"
+        );
+        // not enough values
+        assert_eq!(
+            error_with::<i64>("= $1 or = $3", &[1.into(), 2.into()]),
+            "the placeholder $3 has no value"
+        );
+        assert_eq!(
+            error_with::<i64>("between $1 and $2", &[1.into()]),
+            "the placeholder $2 has no value"
+        );
+        assert_eq!(
+            error_with::<i64>("oneof (1, $1, $65535)", &[1.into()]),
+            "the placeholder $65535 has no value"
+        );
+
+        // the value is checked like a value of the query
+        assert_eq!(
+            error_with::<i64>("> $1", &["a".into()]),
+            "the value 'a' of the operator '>' is not supported for the type i64"
+        );
+        assert_eq!(
+            error_with::<str>("= $1", &[1.into()]),
+            "the value 1 of the operator '=' is not supported for the type str"
+        );
+        assert_eq!(
+            error_with::<i64>("between $1 and $2", &[1.into(), true.into()]),
+            "the value true of the operator 'between' is not supported for the type i64"
+        );
+        assert_eq!(
+            error_with::<i64>("oneof (1, $1, 'x')", &[2.5.into()]),
+            "the value 'x' of the operator 'oneof' is not supported for the type i64"
+        );
+        assert_eq!(
+            error_with::<i64>("like $1", &["a%".into()]),
+            "the operator 'like' is not supported for the type i64"
+        );
+        // a placeholder is not a value
+        assert_eq!(
+            error_with::<i64>("= $1", &[Value::Param(1)]),
+            "the value $1 of the operator '=' is not supported for the type i64"
+        );
+    }
+
     fn error<T: Filterable + ?Sized>(input: &str) -> String {
         let ast = parse(input).unwrap();
         Filter::<T>::compile(&ast).err().unwrap().to_string()
@@ -1437,6 +1673,7 @@ start: 0
 
 #[cfg(test)]
 mod proptests {
+    use super::super::ast::Values;
     use super::super::optimizer::optimize;
     use super::super::query::*;
     use super::*;
@@ -1513,6 +1750,50 @@ mod proptests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(2000))]
+
+        /// A query with placeholders has the same result as the query with their values,
+        /// with and without the optimizer.
+        #[test]
+        fn same_result_with_params(expr in expr(), first in 0..3usize) {
+            let ast = expr.into_ast();
+
+            // every third value is a placeholder
+            let mut with_params = ast.clone();
+            let mut params = Vec::new();
+            let mut count = first;
+            let mut replace = |value: &mut Value<'static>| {
+                count += 1;
+                if count % 3 == 0 {
+                    params.push(*value);
+                    *value = Value::Param(params.len() as u16);
+                }
+            };
+            for node in &mut with_params.nodes {
+                if let Node::Predicate(Predicate { values: Values::One(value), .. }) = node {
+                    replace(value);
+                }
+            }
+            with_params.values.iter_mut().for_each(&mut replace);
+
+            let filter = Filter::<i64>::compile_with(&with_params, &params).unwrap();
+            let optimized = optimize(with_params.clone());
+            let optimized_filter = Filter::<i64>::compile_with(&optimized, &params).unwrap();
+
+            for item in -14..14i64 {
+                let expected = expected(&ast, ast.root(), item);
+                prop_assert_eq!(
+                    filter.matches(&item),
+                    expected,
+                    "item: {}\nquery: {}\nparams: {:?}", item, &with_params, &params
+                );
+                prop_assert_eq!(
+                    optimized_filter.matches(&item),
+                    expected,
+                    "item: {}\n    query: {}\noptimized: {}\nparams: {:?}",
+                    item, &with_params, &optimized, &params
+                );
+            }
+        }
 
         /// The filter has the same result as the query, with and without the optimizer.
         #[test]

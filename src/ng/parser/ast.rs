@@ -55,6 +55,12 @@ pub enum Value<'a> {
     Int(i64),
     Float(f64),
     Text(&'a str),
+    /// A placeholder for a value, which is not a part of the query: `$1`. It is the
+    /// number of the placeholder, the first one is `1`.
+    ///
+    /// The value is set, when the query is translated, see
+    /// [`Filter::compile_with`](super::filter::Filter::compile_with).
+    Param(u16),
 }
 
 impl fmt::Display for Value<'_> {
@@ -64,6 +70,7 @@ impl fmt::Display for Value<'_> {
             Value::Int(i) => write!(fm, "{i}"),
             Value::Float(f) => write!(fm, "{f:?}"),
             Value::Text(t) => write!(fm, "'{t}'"),
+            Value::Param(number) => write!(fm, "${number}"),
         }
     }
 }

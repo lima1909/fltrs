@@ -348,7 +348,7 @@ impl<'a> Parser<'a> {
         Ok(Values::Many { pos, len })
     }
 
-    /// value := BOOL | INT | FLOAT | TEXT
+    /// value := BOOL | INT | FLOAT | TEXT | PARAM
     #[inline(always)]
     fn parse_value(&mut self) -> Result<Value<'a>> {
         let Some(tok) = self.current_token else {
@@ -368,6 +368,11 @@ impl<'a> Parser<'a> {
                 Err(_) => return Err(self.create_parseerror(ErrorKind::InvalidNumber)),
             },
             TokenKind::Text => Value::Text(self.get_tokentext(tok)),
+            // without the `$`: the number starts with 1
+            TokenKind::Param => match self.get_tokentext(tok)[1..].parse() {
+                Ok(number @ 1..) => Value::Param(number),
+                _ => return Err(self.create_parseerror(ErrorKind::InvalidParam)),
+            },
             _ => return Err(self.create_parseerror(ErrorKind::Expected("a value"))),
         };
         self.next_token()?;
@@ -495,6 +500,14 @@ mod test {
     #[test_case("not( (= 1 or = 5) and > 1)" => "(not (and (or = 1 = 5) > 1))")]
     #[test_case("x between 1 and 5 and y = 2" => "(and x between 1 5 y = 2)")]
     #[test_case("x oneof (1, 2) or y oneof (3)"    => "(or x oneof 1 2 y oneof 3)")]
+    #[test_case("x = $1"                         => "x = $1")]
+    #[test_case("> $12"                          => "> $12")]
+    #[test_case("x=$1 and y!=$1"                 => "(and x = $1 y != $1)")]
+    #[test_case("x between $1 and $2"            => "x between $1 $2")]
+    #[test_case("x between 1 and $1"             => "x between 1 $1")]
+    #[test_case("x oneof ($2, 5, $1)"            => "x oneof $2 5 $1")]
+    #[test_case("x like $1 or x = $65535"        => "(or x like $1 x = $65535)")]
+    #[test_case("x = $007"                       => "x = $7")]
     fn parse_ok(input: &str) -> String {
         parse(input).unwrap().to_string()
     }
@@ -514,6 +527,13 @@ mod test {
     #[test_case("x oneof (1 2)"       => (11,  Some(TokenKind::Int),    Expected("',' or ')'")))]
     #[test_case("x oneof (1,)"        => (11,  Some(TokenKind::RParen), Expected("a value")))]
     #[test_case("x = 99999999999999999999" => (4, Some(TokenKind::Int), InvalidNumber))]
+    #[test_case("x = $0"           => (4,  Some(TokenKind::Param), InvalidParam))]
+    #[test_case("x = $000"         => (4,  Some(TokenKind::Param), InvalidParam))]
+    #[test_case("x = $65536"       => (4,  Some(TokenKind::Param), InvalidParam))]
+    #[test_case("x oneof (1, $99999999999999999999)" => (12, Some(TokenKind::Param), InvalidParam))]
+    #[test_case("$1 = 1"           => (0,  Some(TokenKind::Param), Expected("a path, an operator, 'not' or '('")))]
+    #[test_case("x $1"             => (2,  Some(TokenKind::Param), Expected("an operator")))]
+    #[test_case("x = $1 $2"        => (7,  Some(TokenKind::Param), Expected("'and', 'or' or the end of the input")))]
     fn parse_err(input: &str) -> (usize, Option<TokenKind>, ErrorKind) {
         let err = parse(input).unwrap_err();
         (err.pos, err.found, err.kind)
@@ -579,6 +599,9 @@ mod test {
     #[test_case("#"        => (0, 1, TokenError::UnexpectedChar))]
     #[test_case("x = -"    => (5, 6, TokenError::MinusWithoutDigit))]
     #[test_case("x ! 1"    => (3, 4, TokenError::BangWithoutEqual))]
+    #[test_case("x = $"    => (5, 6, TokenError::DollarWithoutDigit))]
+    #[test_case("x = $a"   => (5, 6, TokenError::DollarWithoutDigit))]
+    #[test_case("x between 1 and $" => (17, 18, TokenError::DollarWithoutDigit))]
     #[test_case("x = 'abc" => (7, 8, TokenError::MissingClosingQuote(b'\'')))]
     #[test_case("x = \"abc" => (7, 8, TokenError::MissingClosingQuote(b'"')))]
     #[test_case("x oneof (1, 'a)" => (14, 15, TokenError::MissingClosingQuote(b'\'')))]

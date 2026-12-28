@@ -1,5 +1,11 @@
 //! The parsers of a filter query and what they share: the [`Ast`](ast::Ast) as result
 //! and the [`ParseError`].
+//!
+//! parser steps:
+//! - parse → Ast
+//! - optimize → Ast (optional)
+//! - Filter::compile(ast) → Filter
+//!
 pub mod ast;
 pub mod filter;
 pub mod lexer;
@@ -20,6 +26,8 @@ pub enum ErrorKind {
     /// An identifier at the position of an operator, which is not registered as custom operator.
     UnknownOp,
     InvalidNumber,
+    /// The number of a placeholder is not `1` to `65535`: `$0`
+    InvalidParam,
     /// The input is not a valid token, e.g. an unknown character or a text without closing quote.
     Token(TokenError),
 }
@@ -108,6 +116,10 @@ impl fmt::Display for ParseError {
             },
             ErrorKind::UnknownOp => write!(fm, "unknown operator at position {pos}"),
             ErrorKind::InvalidNumber => write!(fm, "invalid number at position {pos}"),
+            ErrorKind::InvalidParam => write!(
+                fm,
+                "invalid placeholder at position {pos}: the number must be 1 to 65535"
+            ),
             ErrorKind::Token(err) => write!(fm, "{err} at position {pos}"),
         }?;
 

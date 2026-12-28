@@ -769,6 +769,30 @@ mod tests {
         assert_eq!([Value::Int(2), Value::Int(3)], ast.values(&predicate));
     }
 
+    /// The value of a placeholder is not known: only the same placeholder is the same value.
+    #[test]
+    fn params() {
+        assert_eq!(plan("a = $1 or a = $1"), "a = $1");
+        assert_eq!(plan("a = $1 and a = $1 and a = $1"), "a = $1");
+        assert_eq!(plan("not a < $1"), "a >= $1");
+        assert_eq!(plan("not (a = $1 or a = $2)"), "(and a != $1 a != $2)");
+        assert_eq!(plan("a oneof ($1, 2) or a oneof ($1, 2)"), "a oneof $1 2");
+
+        // not the same placeholder: both are needed
+        assert_eq!(plan("a = $1 or a = $2"), "(or a = $1 a = $2)");
+        // the bounds are not known: no `between` and not `false`
+        for input in [
+            "a >= $1 and a <= $2",
+            "a >= 1 and a <= $1",
+            "a >= $1 and a <= 5",
+            "a > $1 and a < $1",
+            "a > 10 and a < $1",
+        ] {
+            let plan = plan(input);
+            assert!(plan.starts_with("(and a "), "{input}: {plan}");
+        }
+    }
+
     #[test_case(Node::True, "false"; "not true")]
     #[test_case(Node::False, "true"; "not false")]
     fn not_constant(constant: Node<'static>, expected: &str) {
