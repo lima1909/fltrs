@@ -402,8 +402,6 @@ impl<'a> Lexer<'a> {
     #[cold]
     #[inline(never)]
     fn error_token(&mut self, pos: usize, error: TokenError) -> Token {
-        // TODO
-        // self.pos += 1;
         Token::new(pos, pos + 1, TokenKind::Error(error))
     }
 

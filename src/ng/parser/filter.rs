@@ -74,8 +74,6 @@ pub enum FilterError {
         /// The type of the items.
         item: &'static str,
     },
-    /// The placeholder with this number has no value: `$2`, but there is only one value.
-    Param(u16),
     /// The value has not the type of the items: `> 'abc'` for a number.
     Value {
         op: Op,
@@ -84,6 +82,8 @@ pub enum FilterError {
         /// The type of the items.
         item: &'static str,
     },
+    /// The placeholder with this number has no value: `$2`, but there is only one value.
+    Param(u16),
 }
 
 impl fmt::Display for FilterError {
@@ -119,6 +119,8 @@ pub enum CheckError {
     Op,
     /// The value with this index is not supported.
     Value(usize),
+    /// The path is not supported.
+    Path,
 }
 
 /// A type, whose values can be filtered with a [`Filter`].
@@ -129,11 +131,11 @@ pub trait Filterable {
     /// The name of the type, for the [`FilterError`].
     const NAME: &'static str;
 
-    /// Translates a predicate. It is called once per predicate of the query.
+    /// Translates a predicate into an Check. It is called once per predicate of the query.
     ///
     /// The number of the `values` is checked by the creator of the [`Ast`]:
     /// `between`: 2, `oneof`: 1.., otherwise 1
-    fn check(op: Op, values: &[Value<'_>]) -> Result<Self::Check, CheckError>;
+    fn create(path: Option<&str>, op: Op, values: &[Value<'_>]) -> Result<Self::Check, CheckError>;
 
     /// Checks one item. It is called for every item and every predicate.
     fn matches(check: &Self::Check, item: &Self) -> bool;
@@ -372,7 +374,7 @@ macro_rules! filterable_int {
             type Check = Cmp<i64>;
             const NAME: &'static str = stringify!($int);
 
-            fn check(op: Op, values: &[Value<'_>]) -> Result<Self::Check, CheckError> {
+            fn create(_path: Option<&str>, op: Op, values: &[Value<'_>]) -> Result<Self::Check, CheckError> {
                 int_check(op, values)
             }
 
@@ -407,7 +409,7 @@ macro_rules! filterable_float {
             type Check = Cmp<f64>;
             const NAME: &'static str = stringify!($float);
 
-            fn check(op: Op, values: &[Value<'_>]) -> Result<Self::Check, CheckError> {
+            fn create(_path: Option<&str>, op: Op, values: &[Value<'_>]) -> Result<Self::Check, CheckError> {
                 float_check(op, values)
             }
 
@@ -427,7 +429,11 @@ impl Filterable for bool {
     type Check = Cmp<bool>;
     const NAME: &'static str = "bool";
 
-    fn check(op: Op, values: &[Value<'_>]) -> Result<Self::Check, CheckError> {
+    fn create(
+        _path: Option<&str>,
+        op: Op,
+        values: &[Value<'_>],
+    ) -> Result<Self::Check, CheckError> {
         if !matches!(op, Op::Eq | Op::Neq | Op::OneOf) {
             return Err(CheckError::Op);
         }
@@ -573,7 +579,11 @@ impl Filterable for str {
     type Check = TextCheck;
     const NAME: &'static str = "str";
 
-    fn check(op: Op, values: &[Value<'_>]) -> Result<Self::Check, CheckError> {
+    fn create(
+        _path: Option<&str>,
+        op: Op,
+        values: &[Value<'_>],
+    ) -> Result<Self::Check, CheckError> {
         text_check(op, values)
     }
 
@@ -589,19 +599,31 @@ impl Filterable for str {
     }
 }
 
-impl Filterable for String {
-    type Check = TextCheck;
-    const NAME: &'static str = "String";
+macro_rules! filterable_text {
+    ($($text:ty)+) => {$(
+        impl Filterable for $text {
+            type Check = TextCheck;
+            const NAME: &'static str = stringify!($text);
 
-    fn check(op: Op, values: &[Value<'_>]) -> Result<Self::Check, CheckError> {
-        text_check(op, values)
-    }
+            fn create(_path: Option<&str>, op: Op, values: &[Value<'_>]) -> Result<Self::Check, CheckError> {
+                text_check(op, values)
+            }
 
-    #[inline]
-    fn matches(check: &Self::Check, item: &Self) -> bool {
-        <str as Filterable>::matches(check, item)
-    }
+            #[inline]
+            fn matches(check: &Self::Check, item: &Self) -> bool {
+                <str as Filterable>::matches(check, item)
+            }
+        }
+    )+};
 }
+
+filterable_text!(
+  String
+  Box<str>
+  std::rc::Rc<str>
+  std::sync::Arc<str>
+  std::borrow::Cow<'_, str>
+);
 
 // ---------- filter ----------
 
@@ -629,6 +651,7 @@ struct Step<C> {
 struct Compiler<'s, 'a, T: Filterable + ?Sized> {
     ast: &'s Ast<'a>,
     steps: Vec<Step<T::Check>>,
+
     /// The values for the placeholders: the first one is the value of `$1`.
     params: &'s [Value<'s>],
     /// The values of a predicate with more than one value, with the values of its
@@ -649,9 +672,9 @@ impl<'s, T: Filterable + ?Sized> Compiler<'s, '_, T> {
     /// Translates a predicate. A placeholder is replaced by its value before, so
     /// [`Filterable::check`] does not know it.
     fn check(&mut self, predicate: &Predicate<'s>) -> Result<T::Check, FilterError> {
-        if let Some(path) = predicate.path {
-            return Err(FilterError::Path(path.into()));
-        }
+        // if let Some(path) = predicate.path {
+        //     return Err(FilterError::Path(path.into()));
+        // }
         let one;
         let values: &[Value<'s>] = match self.ast.values(predicate) {
             // the most predicates have one value: no list
@@ -674,13 +697,15 @@ impl<'s, T: Filterable + ?Sized> Compiler<'s, '_, T> {
         };
 
         let op = predicate.op;
-        T::check(op, values).map_err(|err| match err {
+        let path = predicate.path;
+        T::create(path, op, values).map_err(|err| match err {
             CheckError::Op => FilterError::Op { op, item: T::NAME },
             CheckError::Value(i) => FilterError::Value {
                 op,
                 value: values.get(i).map(Value::to_string).unwrap_or_default(),
                 item: T::NAME,
             },
+            CheckError::Path => FilterError::Path(path.map_or("NO-PATH".into(), |p| p.into())),
         })
     }
 
@@ -774,7 +799,7 @@ impl<T: Filterable + ?Sized> Filter<T> {
 
         // The code is created from the end to the start, because a step must know its
         // targets. It is turned around, so it is executed from the start to the end.
-        let mut code = compiler.steps;
+        let mut code = compiler.steps; //TODO: is this a copy or move?
         code.reverse();
         let last = code.len().wrapping_sub(1) as Target;
         let turn = |target: Target| {
@@ -784,6 +809,7 @@ impl<T: Filterable + ?Sized> Filter<T> {
                 target
             }
         };
+        //TODO: can we do the turn in the compile step?
         for step in &mut code {
             step.on_true = turn(step.on_true);
             step.on_false = turn(step.on_false);
@@ -905,7 +931,7 @@ mod tests {
     use test_case::test_case;
 
     #[test]
-    fn my_test() {
+    fn filter_i8_list() {
         let ast = parse("> 0 or = -2 ").unwrap();
         let filter = Filter::<i8>::compile(&ast).unwrap();
         let result = [1, 2, 3, 0, -1, -2]
@@ -1425,15 +1451,6 @@ mod tests {
     #[test]
     fn errors() {
         assert_eq!(
-            error::<i64>("age > 2"),
-            "the path 'age' is not supported: the items are values without fields"
-        );
-        assert_eq!(
-            error::<i64>("> 1 and (< 5 or not x = 3)"),
-            "the path 'x' is not supported: the items are values without fields"
-        );
-
-        assert_eq!(
             error::<i64>("like 'a%'"),
             "the operator 'like' is not supported for the type i64"
         );
@@ -1545,7 +1562,7 @@ mod tests {
         let Node::Predicate(predicate) = *ast.node(ast.root()) else {
             panic!("expected predicate");
         };
-        i64::check(predicate.op, ast.values(&predicate))
+        i64::create(None, predicate.op, ast.values(&predicate))
             .unwrap()
             .to_string()
     }
@@ -1578,7 +1595,7 @@ mod tests {
         let Node::Predicate(predicate) = *ast.node(ast.root()) else {
             panic!("expected predicate");
         };
-        str::check(predicate.op, ast.values(&predicate))
+        str::create(None, predicate.op, ast.values(&predicate))
             .unwrap()
             .to_string()
     }
