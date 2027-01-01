@@ -75,6 +75,83 @@ impl fmt::Display for Value<'_> {
     }
 }
 
+pub trait FromValue<'a>: Sized {
+    fn to(value: &Value<'a>) -> Option<Self>;
+}
+
+impl<'a> FromValue<'a> for bool {
+    fn to(value: &Value<'a>) -> Option<Self> {
+        match *value {
+            Value::Bool(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+impl<'a> FromValue<'a> for i64 {
+    fn to(value: &Value<'a>) -> Option<Self> {
+        match *value {
+            Value::Int(v) => Some(v),
+            Value::Float(v) => {
+                // const MIN: f64 = i64::MIN as f64;
+                // const MAX_EXCL: f64 = -(i64::MIN as f64);
+                //
+                // let r = v.round(); // or .trunc(), .floor(), .ceil()
+                // if !r.is_finite() || r < MIN || r >= MAX_EXCL {
+                //     None
+                // } else {
+                //     Some(v as i64)
+                // }
+
+                //TODO: is this correct or above
+                if v.fract() == 0.0 {
+                    Some(v as i64)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+impl<'a> FromValue<'a> for f64 {
+    fn to(value: &Value<'a>) -> Option<Self> {
+        match *value {
+            Value::Int(v) => Some(v as f64),
+            Value::Float(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+impl<'a> FromValue<'a> for &'a str {
+    fn to(value: &Value<'a>) -> Option<Self> {
+        match *value {
+            Value::Text(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+impl<'a> FromValue<'a> for String {
+    fn to(value: &Value<'a>) -> Option<Self> {
+        match *value {
+            Value::Text(v) => Some(v.into()),
+            _ => None,
+        }
+    }
+}
+
+impl<'a> FromValue<'a> for Box<str> {
+    fn to(value: &Value<'a>) -> Option<Self> {
+        match *value {
+            Value::Text(v) => Some(Box::from(v)),
+            _ => None,
+        }
+    }
+}
+
 /// The values of a [`Predicate`].
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub(crate) enum Values<'a> {

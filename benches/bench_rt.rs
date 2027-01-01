@@ -79,6 +79,7 @@ path_resolver!(Point: name, x);
 
 enum PointCheck {
     Name(TextCheck),
+    // Name(Cmp<String>),
     X(Cmp<i64>),
 }
 
@@ -86,10 +87,15 @@ impl Fltrable for Point {
     type Check = PointCheck;
     const NAME: &'static str = "Point";
 
-    fn create(path: Option<&str>, op: Op, values: &[Value<'_>]) -> Result<Self::Check, CheckError> {
+    fn create_check(
+        path: Option<&str>,
+        op: Op,
+        values: &[Value<'_>],
+    ) -> Result<Self::Check, CheckError> {
         match path {
-            Some("name") => Ok(PointCheck::Name(String::create(None, op, values)?)),
-            Some("x") => Ok(PointCheck::X(i32::create(None, op, values)?)),
+            Some("name") => Ok(PointCheck::Name(String::create_check(None, op, values)?)),
+            // Some("name") => Ok(PointCheck::Name(Cmp::new(op, values)?)),
+            Some("x") => Ok(PointCheck::X(i32::create_check(None, op, values)?)),
             _ => Err(CheckError::Path),
         }
     }
@@ -98,10 +104,39 @@ impl Fltrable for Point {
     fn matches(check: &Self::Check, item: &Self) -> bool {
         match check {
             PointCheck::Name(check) => String::matches(check, &item.name),
+            // PointCheck::Name(check) => check.matches(&item.name),
             PointCheck::X(check) => i32::matches(check, &item.x),
         }
     }
 }
+
+// -------------------------
+//TODO: i want e new impl for i64
+// #[derive(Debug, PartialEq, Eq)]
+// struct MyI64(i64);
+//
+// impl Fltrable for MyI64 {
+//     type Check = MyI64;
+//     const NAME: &'static str = "MyI64";
+//
+//     fn create_check(
+//         _path: Option<&str>,
+//         op: Op,
+//         values: &[Value<'_>],
+//     ) -> Result<Self::Check, CheckError> {
+//         if !matches!(op, Op::Eq) {
+//             return Err(CheckError::Op);
+//         }
+//
+//         Ok(MyI64(i64::to(&values[0]).unwrap()))
+//     }
+//
+//     #[inline]
+//     fn matches(check: &Self::Check, item: &Self) -> bool {
+//         check.0 == item.0
+//     }
+// }
+// -------------------------
 
 fn get_points() -> Vec<Point> {
     vec![
