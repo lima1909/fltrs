@@ -1,73 +1,111 @@
 use criterion::{criterion_group, criterion_main, Criterion};
-use fltrs::ng::parser::ast::{Op, Value};
-use fltrs::ng::parser::filter::{CheckError, Cmp, Filter, Filterable as Fltrable, TextCheck};
+use fltrs::ng::parser::ast::{FromValue, Op, Value};
+use fltrs::ng::parser::filter::{
+    CheckError, Checker, Cmp, Filter, Filterable as Fltrable, TextCheck,
+};
 use fltrs::ng::parser::parser::{self};
 use fltrs::ng::parser::parser_spp::{self};
 use fltrs::{path_resolver, Filterable};
 
-fn std_rust(c: &mut Criterion) {
+/// `x = 42 or name = "Point"`: std Rust, both parsers of ng and the old query.
+fn query_point(c: &mut Criterion) {
+    const QUERY: &str = r#"x = 42 or name = "Point""#;
+    let points = &get_points();
+
+    // boxing, because the rust compile optiomize the Point string
+    use std::hint::black_box;
     c.bench_function("std.Rust", |b| {
+        let x = black_box(42);
+        let name = black_box(String::from("Point"));
+
         b.iter(|| {
             assert_eq!(
-                55,
-                get_points()
-                    .into_iter()
-                    .filter(|p| p.x == 42 || p.name == "Point")
+                HITS,
+                black_box(points)
+                    .iter()
+                    .filter(|p| p.x == *black_box(&x) || p.name == *black_box(&name))
                     .count()
             );
         })
     });
-}
 
-fn query(c: &mut Criterion) {
-    c.bench_function("query", |b| {
-        b.iter(|| {
-            assert_eq!(
-                55,
-                get_points()
-                    .into_iter()
-                    .filter(fltrs::query(r#"x = 42 or name = "Point""#).unwrap())
-                    .count()
-            );
-        })
-    });
-}
-
-fn query_ng(c: &mut Criterion) {
     c.bench_function("query_ng", |b| {
         b.iter(|| {
-            let ast = parser::parse(r#"x = 42 or name = "Point""#).unwrap();
+            let ast = parser::parse(QUERY).unwrap();
             let filter = Filter::<Point>::compile(&ast).unwrap();
 
             assert_eq!(
-                55,
-                get_points()
-                    .into_iter()
-                    .filter(|point| { filter.matches(point) })
-                    .count()
+                HITS,
+                points.iter().filter(|point| filter.matches(point)).count()
             );
         })
     });
-}
 
-fn query_ng_spp(c: &mut Criterion) {
     c.bench_function("query_ng_spp", |b| {
         b.iter(|| {
-            let ast = parser_spp::parse(r#"x = 42 or name = "Point""#).unwrap();
+            let ast = parser_spp::parse(QUERY).unwrap();
             let filter = Filter::<Point>::compile(&ast).unwrap();
 
             assert_eq!(
-                55,
-                get_points()
-                    .into_iter()
-                    .filter(|point| { filter.matches(point) })
+                HITS,
+                points.iter().filter(|point| filter.matches(point)).count()
+            );
+        })
+    });
+
+    c.bench_function("query_fltrs", |b| {
+        b.iter(|| {
+            assert_eq!(
+                HITS,
+                points
+                    .iter()
+                    .filter(fltrs::query_ref(QUERY).unwrap())
                     .count()
             );
         })
     });
 }
 
-criterion_group!(benches, std_rust, query_ng, query_ng_spp, query);
+/// Only `name = "Point"`: with the check of the `Point` and with the check [`NameEq`].
+fn query_point_name_only(c: &mut Criterion) {
+    const QUERY: &str = r#"name = "Point""#;
+    let points = &get_points();
+
+    c.bench_function("std.Rust name", |b| {
+        b.iter(|| {
+            assert_eq!(
+                NAME_HITS,
+                points.iter().filter(|p| p.name == "Point").count()
+            );
+        })
+    });
+
+    c.bench_function("query_ng name", |b| {
+        b.iter(|| {
+            let ast = parser::parse(QUERY).unwrap();
+            let filter = Filter::<Point>::compile(&ast).unwrap();
+
+            assert_eq!(
+                NAME_HITS,
+                points.iter().filter(|point| filter.matches(point)).count()
+            );
+        })
+    });
+
+    c.bench_function("query_ng name (NameEq)", |b| {
+        b.iter(|| {
+            let ast = parser::parse(QUERY).unwrap();
+            let filter = Filter::<Point, NameEq>::compile(&ast).unwrap();
+
+            assert_eq!(
+                NAME_HITS,
+                points.iter().filter(|point| filter.matches(point)).count()
+            );
+        })
+    });
+}
+
+criterion_group!(benches, query_point, query_point_name_only);
 criterion_main!(benches);
 
 struct Point {
@@ -110,323 +148,52 @@ impl Fltrable for Point {
     }
 }
 
-// -------------------------
-//TODO: i want e new impl for i64
-// #[derive(Debug, PartialEq, Eq)]
-// struct MyI64(i64);
-//
-// impl Fltrable for MyI64 {
-//     type Check = MyI64;
-//     const NAME: &'static str = "MyI64";
-//
-//     fn create_check(
-//         _path: Option<&str>,
-//         op: Op,
-//         values: &[Value<'_>],
-//     ) -> Result<Self::Check, CheckError> {
-//         if !matches!(op, Op::Eq) {
-//             return Err(CheckError::Op);
-//         }
-//
-//         Ok(MyI64(i64::to(&values[0]).unwrap()))
-//     }
-//
-//     #[inline]
-//     fn matches(check: &Self::Check, item: &Self) -> bool {
-//         check.0 == item.0
-//     }
-// }
-// -------------------------
+/// A check only for `name = '...'`: every other path and every other operator is an error.
+///
+/// It is a second check for the `Point` (next to its `Filterable`), so it is a `Checker`.
+struct NameEq;
 
+impl Checker<Point> for NameEq {
+    /// The value of the query: there is no enum, because there is only one comparison.
+    type Check = Box<str>;
+    const NAME: &'static str = "Point";
+
+    fn create_check(
+        path: Option<&str>,
+        op: Op,
+        values: &[Value<'_>],
+    ) -> Result<Self::Check, CheckError> {
+        if path != Some("name") {
+            return Err(CheckError::Path);
+        }
+        if op != Op::Eq {
+            return Err(CheckError::Op);
+        }
+        values
+            .first()
+            .and_then(FromValue::to)
+            .ok_or(CheckError::Value(0))
+    }
+
+    #[inline]
+    fn matches(check: &Self::Check, item: &Point) -> bool {
+        *item.name == **check
+    }
+}
+
+/// The number of the points of the benchmark.
+const POINTS: usize = 1000;
+/// The number of the points with `x = 42 or name = "Point"`.
+const HITS: usize = 733;
+/// The number of the points with `name = "Point"`.
+const NAME_HITS: usize = 667;
+
+/// Every third point has the name "Bad" and every fifth point has `x = 42`.
 fn get_points() -> Vec<Point> {
-    vec![
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 43,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 42,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 42,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 42,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 42,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 42,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 42,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 42,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 42,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 42,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 42,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Point"),
-        },
-        Point {
-            x: 4,
-            name: String::from("Bad"),
-        },
-        Point {
-            x: 42,
-            name: String::from("Point"),
-        },
-    ]
+    (0..POINTS)
+        .map(|i| Point {
+            x: if i % 5 == 0 { 42 } else { 4 },
+            name: String::from(if i % 3 == 1 { "Bad" } else { "Point" }),
+        })
+        .collect()
 }

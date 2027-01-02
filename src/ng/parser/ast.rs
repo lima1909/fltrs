@@ -93,18 +93,9 @@ impl<'a> FromValue<'a> for i64 {
         match *value {
             Value::Int(v) => Some(v),
             Value::Float(v) => {
-                // const MIN: f64 = i64::MIN as f64;
-                // const MAX_EXCL: f64 = -(i64::MIN as f64);
-                //
-                // let r = v.round(); // or .trunc(), .floor(), .ceil()
-                // if !r.is_finite() || r < MIN || r >= MAX_EXCL {
-                //     None
-                // } else {
-                //     Some(v as i64)
-                // }
-
-                //TODO: is this correct or above
-                if v.fract() == 0.0 {
+                const MIN: f64 = i64::MIN as f64; // -2^63, exact value
+                const END: f64 = -(i64::MIN as f64); //  2^63, first value behind
+                if v.fract() == 0.0 && (MIN..END).contains(&v) {
                     Some(v as i64)
                 } else {
                     None

@@ -22,13 +22,13 @@
 //!
 //! | Type of the items | Operators | Values |
 //! |---|---|---|
-//! | `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32` | `=` `!=` `<` `<=` `>` `>=` `between` `oneof` | integers and floats |
+//! | `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32` | `=` `!=` `<` `<=` `>` `>=` `between` `oneof` | integers and floats without a fraction |
 //! | `f32`, `f64` | `=` `!=` `<` `<=` `>` `>=` `between` `oneof` | integers and floats |
 //! | `str`, `String` | `=` `!=` `<` `<=` `>` `>=` `between` `oneof` `like` | texts |
 //! | `bool` | `=` `!=` `oneof` | booleans |
 //!
-//! - An integer is compared with a float like a number: `> 2.5` matches `3`, `= 2.5` matches
-//!   no integer.
+//! - A float without a fraction is a value for an integer: `> 2.0` is like `> 2`. Every
+//!   other float is an error: `> 2.5`, or a float, which is too big for an `i64`.
 //! - Texts are compared byte by byte (case-sensitive).
 //! - `like` is like in SQL: `%` is any number of characters and `_` is exactly one character.
 //!   There is no escape character.
@@ -54,6 +54,53 @@
 //! ```
 //!
 //! A text is used as it is, so it needs no quotes and it can not change the query.
+//!
+//! # Another check for a type
+//!
+//! [`Filterable`] is the check of a type and a type can have only one implementation. The
+//! second parameter of the [`Filter`] is a [`Checker`], which replaces it: so the same type
+//! can be checked in another way, also a type like `i8` or `str`.
+//!
+//! ```
+//! use fltrs::ng::parser::ast::{Op, Value};
+//! use fltrs::ng::parser::filter::{CheckError, Checker, Filter, TextCheck};
+//! use fltrs::ng::parser::parser::parse;
+//!
+//! /// Texts without the difference between upper and lower case (ASCII).
+//! struct IgnoreCase;
+//!
+//! impl Checker<str> for IgnoreCase {
+//!     type Check = TextCheck;
+//!     const NAME: &'static str = "str";
+//!
+//!     fn create_check(
+//!         _path: Option<&str>,
+//!         op: Op,
+//!         values: &[Value<'_>],
+//!     ) -> Result<Self::Check, CheckError> {
+//!         let lower = |value: &Value<'_>| match value {
+//!             Value::Text(text) => Some(text.to_ascii_lowercase()),
+//!             _ => None,
+//!         };
+//!         let lower: Vec<Option<String>> = values.iter().map(lower).collect();
+//!         let values: Vec<Value<'_>> = values
+//!             .iter()
+//!             .zip(&lower)
+//!             .map(|(value, lower)| lower.as_deref().map_or(*value, Value::Text))
+//!             .collect();
+//!         TextCheck::new(op, &values)
+//!     }
+//!
+//!     fn matches(check: &Self::Check, item: &str) -> bool {
+//!         check.matches(&item.to_ascii_lowercase())
+//!     }
+//! }
+//!
+//! let ast = parse("like 'pa%'")?;
+//! assert!(!Filter::<str>::compile(&ast)?.matches("Paul"));
+//! assert!(Filter::<str, IgnoreCase>::compile(&ast)?.matches("Paul"));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 //!
 //! An item is checked in a loop, without recursion: the logic of the query is translated
 //! into jumps, so a predicate, which is not needed for the result, is skipped.
@@ -112,7 +159,7 @@ impl fmt::Display for FilterError {
 
 impl std::error::Error for FilterError {}
 
-/// Why a predicate can not be translated, see [`Filterable::check`].
+/// Why a predicate can not be translated, see [`Filterable::create_check`].
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum CheckError {
     /// The operator is not supported.
@@ -124,6 +171,9 @@ pub enum CheckError {
 }
 
 /// A type, whose values can be filtered with a [`Filter`].
+///
+/// It is the check of the [`DefaultChecker`], so it is used by a `Filter<T>`. A type can
+/// have only one implementation: another check for the same type is a [`Checker`].
 pub trait Filterable {
     /// A predicate, which is translated for this type.
     type Check;
@@ -145,14 +195,61 @@ pub trait Filterable {
     fn matches(check: &Self::Check, item: &Self) -> bool;
 }
 
+/// How the items of the type `T` are checked: the second parameter of a [`Filter`].
+///
+/// It is like [`Filterable`], but it is not a trait of the items. So one type of items
+/// can have more than one check, and a check for a type of another crate (`i8`, `str`)
+/// is possible: the implementation is for a type of its own.
+///
+/// It is only a type, there is no value of it: a `Filter` is as big and as fast
+/// as with [`Filterable`].
+pub trait Checker<T: ?Sized> {
+    /// A predicate, which is translated for the type `T`.
+    type Check;
+
+    /// The name of the type of the items, for the [`FilterError`].
+    const NAME: &'static str;
+
+    /// Translates a predicate into an Check. It is called once per predicate of the query.
+    ///
+    /// The number of the `values` is checked by the creator of the [`Ast`]:
+    /// `between`: 2, `oneof`: 1.., otherwise 1
+    fn create_check(
+        path: Option<&str>,
+        op: Op,
+        values: &[Value<'_>],
+    ) -> Result<Self::Check, CheckError>;
+
+    /// Checks one item. It is called for every item and every predicate.
+    fn matches(check: &Self::Check, item: &T) -> bool;
+}
+
+/// The [`Checker`] of a `Filter<T>`: it checks the items with their [`Filterable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DefaultChecker;
+
+impl<T: Filterable + ?Sized> Checker<T> for DefaultChecker {
+    type Check = T::Check;
+    const NAME: &'static str = T::NAME;
+
+    #[inline]
+    fn create_check(
+        path: Option<&str>,
+        op: Op,
+        values: &[Value<'_>],
+    ) -> Result<Self::Check, CheckError> {
+        T::create_check(path, op, values)
+    }
+
+    #[inline]
+    fn matches(check: &Self::Check, item: &T) -> bool {
+        T::matches(check, item)
+    }
+}
+
 /// A translated comparison with the values of a query.
 #[derive(Debug, PartialEq, Clone)]
 pub enum Cmp<T> {
-    /// Matches every item: `!= 2.5` for an integer.
-    Always,
-    /// Matches no item: `= 2.5` for an integer.
-    Never,
-
     Eq(T),
     Ne(T),
     Lt(T),
@@ -207,8 +304,6 @@ impl<T> Cmp<T> {
         I: PartialOrd + ?Sized,
     {
         match self {
-            Cmp::Always => true,
-            Cmp::Never => false,
             Cmp::Eq(value) => item == value.borrow(),
             Cmp::Ne(value) => item != value.borrow(),
             Cmp::Lt(value) => item < value.borrow(),
@@ -233,8 +328,6 @@ impl<T: fmt::Display> Cmp<T> {
             value(v, fm)
         };
         match self {
-            Cmp::Always => fm.write_str("true"),
-            Cmp::Never => fm.write_str("false"),
             Cmp::Eq(v) => one("=", v),
             Cmp::Ne(v) => one("!=", v),
             Cmp::Lt(v) => one("<", v),
@@ -260,7 +353,7 @@ impl<T: fmt::Display> Cmp<T> {
 }
 
 /// Shows the comparison like it is written in a query: `> 5`, `between 1 and 5` or
-/// `oneof (1, 2)`. [`Cmp::Always`] is `true` and [`Cmp::Never`] is `false`.
+/// `oneof (1, 2)`.
 impl<T: fmt::Display> fmt::Display for Cmp<T> {
     fn fmt(&self, fm: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.fmt_with(fm, |value, fm| write!(fm, "{value}"))
@@ -500,9 +593,9 @@ struct Step<C> {
 }
 
 /// Translates the nodes of an [`Ast`] into [`Step`]s, from the end to the start.
-struct Compiler<'s, 'a, T: Filterable + ?Sized> {
+struct Compiler<'s, 'a, T: ?Sized, C: Checker<T>> {
     ast: &'s Ast<'a>,
-    steps: Vec<Step<T::Check>>,
+    steps: Vec<Step<C::Check>>,
 
     /// The values for the placeholders: the first one is the value of `$1`.
     params: &'s [Value<'s>],
@@ -511,7 +604,7 @@ struct Compiler<'s, 'a, T: Filterable + ?Sized> {
     bound: Vec<Value<'s>>,
 }
 
-impl<'s, T: Filterable + ?Sized> Compiler<'s, '_, T> {
+impl<'s, T: ?Sized, C: Checker<T>> Compiler<'s, '_, T, C> {
     fn param(&self, number: u16) -> Result<Value<'s>, FilterError> {
         // the first placeholder is `$1`
         (number as usize)
@@ -522,8 +615,8 @@ impl<'s, T: Filterable + ?Sized> Compiler<'s, '_, T> {
     }
 
     /// Translates a predicate. A placeholder is replaced by its value before, so
-    /// [`Filterable::check`] does not know it.
-    fn create_check(&mut self, predicate: &Predicate<'s>) -> Result<T::Check, FilterError> {
+    /// [`Checker::create_check`] does not know it.
+    fn create_check(&mut self, predicate: &Predicate<'s>) -> Result<C::Check, FilterError> {
         let one;
 
         // replace placeholder
@@ -549,12 +642,12 @@ impl<'s, T: Filterable + ?Sized> Compiler<'s, '_, T> {
 
         let op = predicate.op;
         let path = predicate.path;
-        T::create_check(path, op, values).map_err(|err| match err {
-            CheckError::Op => FilterError::Op { op, item: T::NAME },
+        C::create_check(path, op, values).map_err(|err| match err {
+            CheckError::Op => FilterError::Op { op, item: C::NAME },
             CheckError::Value(i) => FilterError::Value {
                 op,
                 value: values.get(i).map(Value::to_string).unwrap_or_default(),
-                item: T::NAME,
+                item: C::NAME,
             },
             CheckError::Path => FilterError::Path(path.map_or("NO-PATH".into(), |p| p.into())),
         })
@@ -615,9 +708,11 @@ impl<'s, T: Filterable + ?Sized> Compiler<'s, '_, T> {
 }
 
 /// A query, which is translated for the items of the type `T`, see the [module](self).
-pub struct Filter<T: Filterable + ?Sized> {
+///
+/// `C` is the check of the items: without it, it is the [`Filterable`] of `T`.
+pub struct Filter<T: ?Sized, C: Checker<T> = DefaultChecker> {
     /// The steps in the order, in which they are executed: a jump goes always forward.
-    code: Vec<Step<T::Check>>,
+    code: Vec<Step<C::Check>>,
     /// The first step, or the result of a query without a predicate.
     entry: Target,
     /// The query is only one predicate: `Some(true)`, if it must not match (`not = 5`).
@@ -625,7 +720,7 @@ pub struct Filter<T: Filterable + ?Sized> {
     single: Option<bool>,
 }
 
-impl<T: Filterable + ?Sized> Filter<T> {
+impl<T: ?Sized, C: Checker<T>> Filter<T, C> {
     /// Translates the query. The [`Ast`] is not needed afterwards.
     ///
     /// A query with a placeholder (`$1`) is an error: [`Filter::compile_with`]
@@ -640,7 +735,7 @@ impl<T: Filterable + ?Sized> Filter<T> {
     /// The [`Ast`] is not changed, so it can be translated again with other values. The
     /// values are not needed afterwards. A value without a placeholder is ignored.
     pub fn compile_with(ast: &Ast<'_>, params: &[Value<'_>]) -> Result<Self, FilterError> {
-        let mut compiler = Compiler::<T> {
+        let mut compiler = Compiler::<T, C> {
             ast,
             steps: Vec::with_capacity(ast.nodes.len()),
             params,
@@ -688,13 +783,13 @@ impl<T: Filterable + ?Sized> Filter<T> {
     pub fn matches(&self, item: &T) -> bool {
         if let (Some(negate), Some(step)) = (self.single, self.code.first()) {
             // without a jump, which depends on the item
-            return T::matches(&step.check, item) != negate;
+            return C::matches(&step.check, item) != negate;
         }
 
         let mut pc = self.entry;
         while pc < FALSE {
             let step = &self.code[pc as usize];
-            pc = if T::matches(&step.check, item) {
+            pc = if C::matches(&step.check, item) {
                 step.on_true
             } else {
                 step.on_false
@@ -715,9 +810,9 @@ impl<T: Filterable + ?Sized> Filter<T> {
 ///    1  true -> 2      false -> FALSE  < 5
 ///    2  true -> TRUE   false -> FALSE  > 0
 /// ```
-impl<T: Filterable + ?Sized> fmt::Display for Filter<T>
+impl<T: ?Sized, C: Checker<T>> fmt::Display for Filter<T, C>
 where
-    T::Check: fmt::Display,
+    C::Check: fmt::Display,
 {
     fn fmt(&self, fm: &mut fmt::Formatter<'_>) -> fmt::Result {
         /// A target: a step or a result.
@@ -747,9 +842,9 @@ where
     }
 }
 
-impl<T: Filterable + ?Sized> fmt::Debug for Filter<T>
+impl<T: ?Sized, C: Checker<T>> fmt::Debug for Filter<T, C>
 where
-    T::Check: fmt::Debug,
+    C::Check: fmt::Debug,
 {
     fn fmt(&self, fm: &mut fmt::Formatter<'_>) -> fmt::Result {
         fm.debug_struct("Filter")
@@ -759,9 +854,9 @@ where
     }
 }
 
-impl<T: Filterable + ?Sized> Clone for Filter<T>
+impl<T: ?Sized, C: Checker<T>> Clone for Filter<T, C>
 where
-    T::Check: Clone,
+    C::Check: Clone,
 {
     fn clone(&self) -> Self {
         Self {
@@ -857,60 +952,97 @@ mod tests {
         );
     }
 
-    /// The first float, which is too big for an `i64`: 2^63
-    // const I64_END: f64 = 9_223_372_036_854_775_807.0;
-    // const I64_END: f64 = 9_223_372_036_854_775_808.0;
+    /// A float without fraction is an `i64`, but only in the range of an `i64`.
+    #[test]
+    fn int_with_float_range() {
+        // the biggest f64, which is an i64: 2^63 - 1024
+        const BIGGEST: i64 = 9_223_372_036_854_774_784;
+        let ints = [i64::MIN, 0, BIGGEST, i64::MAX];
 
-    //TODO: this test should accept: 9223372036854775807.0 as i64
-    // #[test]
-    // fn my_test() {
-    //     // let imax = i64::MAX;
-    //     let input = "= 9223372036854775807.0";
-    //     // let input = &format!("= {imax}.0");
-    //     let ast = parse(input).unwrap();
-    //
-    //     let result = Filter::<i64>::compile(&ast);
-    //     match result {
-    //         Ok(r) => assert!(!r.matches(&2)),
-    //         // the value 9.223372036854776e18 of the operator '=' is not supported for the type i64
-    //         Err(e) => println!("{e}"),
-    //     };
-    // }
+        assert_eq!(hits("= 9223372036854774784.0", &ints), [BIGGEST]);
+        assert_eq!(hits("= -9223372036854775808.0", &ints), [i64::MIN]);
 
-    // #[test]
-    // fn int_with_huge_float() {
-    //     let ints = [i64::MIN, -1, 0, 1, i64::MAX];
-    //     let run = |expr: Expr<'_>| hits_of(expr.into_ast(), &ints);
-    //     let none = Vec::<i64>::new();
-    //
-    //     // 1e30 and 2^63 are no `i64`
-    //     for big in [1e30, I64_END] {
-    //         assert_eq!(run(query::gt(None, big)), none, "{big}");
-    //         assert_eq!(run(query::ge(None, big)), none, "{big}");
-    //         assert_eq!(run(query::eq(None, big)), none, "{big}");
-    //         assert_eq!(run(query::lt(None, big)), ints, "{big}");
-    //         assert_eq!(run(query::le(None, big)), ints, "{big}");
-    //         assert_eq!(run(query::ne(None, big)), ints, "{big}");
-    //         assert_eq!(run(query::between(None, 0, big)), [0, 1, i64::MAX]);
-    //         assert_eq!(run(query::between(None, big, 0)), none, "{big}");
-    //         assert_eq!(run(query::oneof(None, [big, 1.0])), [1], "{big}");
-    //     }
-    //     for small in [-1e30, f64::NEG_INFINITY] {
-    //         assert_eq!(run(query::gt(None, small)), ints, "{small}");
-    //         assert_eq!(run(query::ge(None, small)), ints, "{small}");
-    //         assert_eq!(run(query::ne(None, small)), ints, "{small}");
-    //         assert_eq!(run(query::lt(None, small)), none, "{small}");
-    //         assert_eq!(run(query::le(None, small)), none, "{small}");
-    //         assert_eq!(run(query::eq(None, small)), none, "{small}");
-    //         assert_eq!(run(query::between(None, small, 0)), [i64::MIN, -1, 0]);
-    //         assert_eq!(run(query::between(None, small, 1e30)), ints, "{small}");
-    //     }
-    //     // -2^63 is the smallest `i64`
-    //     assert_eq!(run(query::ge(None, -I64_END)), ints);
-    //     assert_eq!(run(query::eq(None, -I64_END)), [i64::MIN]);
-    //     assert_eq!(run(query::lt(None, -I64_END)), none);
-    //     assert_eq!(run(query::gt(None, -I64_END)), [-1, 0, 1, i64::MAX]);
-    // }
+        // 9223372036854775807.0 is not an f64: it is read as 2^63, which is not an i64
+        for input in [
+            "= 9223372036854775807.0",
+            "= 9223372036854775808.0",
+            "= -9223372036854777856.0",
+            "> 1000000000000000000000000000000.0",
+        ] {
+            let ast = parse(input).unwrap();
+            assert_eq!(ast, parser_spp::parse(input).unwrap(), "{input}");
+            let err = Filter::<i64>::compile(&ast).err().unwrap().to_string();
+            assert!(
+                err.ends_with("is not supported for the type i64"),
+                "{input}: {err}"
+            );
+        }
+    }
+
+    /// Another check for `i8`: the value of the query is the absolute value of the item.
+    struct Abs;
+
+    impl Checker<i8> for Abs {
+        type Check = Cmp<i64>;
+        const NAME: &'static str = "abs i8";
+
+        fn create_check(
+            _path: Option<&str>,
+            op: Op,
+            values: &[Value<'_>],
+        ) -> Result<Self::Check, CheckError> {
+            Cmp::new(op, values)
+        }
+
+        fn matches(check: &Self::Check, item: &i8) -> bool {
+            check.matches(&i64::from(*item).abs())
+        }
+    }
+
+    #[test]
+    fn checker_for_a_type_with_filterable() {
+        let items = [-128i8, -3, -1, 0, 1, 3, 127];
+        let run = |input: &str| -> (Vec<i8>, Vec<i8>) {
+            let ast = optimize(parse(input).unwrap());
+            let default = Filter::<i8>::compile(&ast).unwrap();
+            let abs = Filter::<i8, Abs>::compile(&ast).unwrap();
+            (
+                items
+                    .iter()
+                    .copied()
+                    .filter(|i| default.matches(i))
+                    .collect(),
+                items.iter().copied().filter(|i| abs.matches(i)).collect(),
+            )
+        };
+
+        assert_eq!(run("= 3"), (vec![3], vec![-3, 3]));
+        assert_eq!(run(">= 3 and not = 127"), (vec![3], vec![-128, -3, 3]));
+        assert_eq!(run("= 128 or < 1"), (vec![-128, -3, -1, 0], vec![-128, 0]));
+
+        // with placeholders
+        let ast = parse("between $1 and $2").unwrap();
+        let abs = Filter::<i8, Abs>::compile_with(&ast, &[1.into(), 3.into()]).unwrap();
+        let hits: Vec<i8> = items.iter().copied().filter(|i| abs.matches(i)).collect();
+        assert_eq!(hits, [-3, -1, 1, 3]);
+
+        // the name and the operators are the ones of the checker
+        let ast = parse("= 'a'").unwrap();
+        assert_eq!(
+            "the value 'a' of the operator '=' is not supported for the type abs i8",
+            Filter::<i8, Abs>::compile(&ast).err().unwrap().to_string()
+        );
+        let ast = parse("like 'a'").unwrap();
+        assert_eq!(
+            "the operator 'like' is not supported for the type abs i8",
+            Filter::<i8, Abs>::compile(&ast).err().unwrap().to_string()
+        );
+
+        // Display, Debug and Clone do not need the `Filterable`
+        let filter = Filter::<i8, Abs>::compile(&parse("> 1").unwrap()).unwrap();
+        assert_eq!(filter.to_string(), filter.clone().to_string());
+        assert!(format!("{filter:?}").starts_with("Filter"));
+    }
 
     #[test]
     fn int_types() {
@@ -930,7 +1062,7 @@ mod tests {
         assert_eq!(hits("!= 0", &[i32::MIN, 0, i32::MAX]), [i32::MIN, i32::MAX]);
     }
 
-    // a float is compared like a number
+    // a float without a fraction is an integer
     #[test_case("= 2.0"                  => vec![2])]
     #[test_case("!= 2.0"                 => vec![-3, 0, 1, 3, 5, 10])]
     #[test_case("> 2.0"                  => vec![3, 5, 10])]
